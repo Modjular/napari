@@ -22,13 +22,6 @@ test "halving keeps the sign of small integers" {
     assert out == [0xfc]
 }
 
-test "level factors ignore rounding of odd sizes" {
-    assert factor(1001, 501) == 2.0
-    assert factor(1001, 500) == 2.0
-    assert factor(1000, 1000) == 1.0
-    assert factor(1000, 400) == 2.5
-}
-
 test "IPv4 addresses" {
     assert parse_ipv4("127.0.0.1") == .Some(0x7f000001)
     assert parse_ipv4("localhost") == .Some(0x7f000001)

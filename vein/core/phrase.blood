@@ -1,0 +1,243 @@
+/// The words of `vein set`: `--z 5 --colormap magma` becomes edits, and a scene becomes text.
+namespace vein.core
+
+/// A request that makes no sense, in words for the person or agent who made it.
+@derive(Eq, Show)
+pub struct Unclear { pub message: str }
+
+@derive(std.Json)
+pub struct Phrase { pub name: str, pub value: str }
+
+priv const SETTINGS: str = "layer, view, zoom, center, name, visible, opacity, blending, gamma, contrast, colormap, interpolation"
+
+priv fn unclear(message: str) -> Unclear { Unclear { message: message.clone() } }
+
+/// Makes the edits a list of phrases asks for, all or none, and returns them. `layer` picks the
+/// layer the settings are for; without it they are for the selected one.
+pub fn Scene.obey(mut s: Scene, phrases: [Phrase]) -> Vec<Edit> fails { Unclear } {
+    let draft = s.clone()
+    let out: Vec<Edit> = []
+    // The layer first, wherever it was written.
+    for first in [true, false] {
+        for p in phrases {
+            if (p.name == "layer") != first { continue }
+            let e = draft.read(p)?
+            draft.apply(e)
+            out.push(move e)
+        }
+    }
+    s = move draft
+    move out
+}
+
+priv fn Scene.read(s: Scene, p: Phrase) -> Edit fails { Unclear } {
+    let v = p.value
+    match p.name {
+        "layer" => return .Select { layer: s.named(v)? },
+        "view" => return .Order { order: s.facing(v)? },
+        "zoom" => {
+            let camera = s.camera.clone()
+            if v == "fit" {
+                camera.home = true
+                return .Camera { camera }
+            }
+            let l = s.layers[s.chosen()?]
+            let percent = number(if v.ends_with("%") { v.replace("%", "") } else { v.clone() }, p.name)?
+            if !(percent > 0.0) { fail unclear("--zoom takes a percentage above 0, or fit") }
+            let zoom = s.bound_zoom(s.canvas, percent / 100.0 / l.scale[l.rank() - 1])
+            return .Camera { camera: s.camera_at(Eye { zoom, ..s.eye(s.canvas) }) }
+        },
+        "center" => {
+            let l = s.layers[s.chosen()?]
+            let (y, x) = pair(v, p.name)?
+            let (row, col) = s.across()
+            let i = s.own(l, row, s.axes.len()) ?? fail unclear("${l.name} has no rows in this view")
+            let j = s.own(l, col, s.axes.len()) ?? fail unclear("${l.name} has no columns in this view")
+            let eye = s.eye(s.canvas)
+            return .Camera { camera: s.camera_at(Eye { y: l.origin[i] + y * l.scale[i], x: l.origin[j] + x * l.scale[j], zoom: eye.zoom }) }
+        },
+        _ => {},
+    }
+    for i in 0..s.axes.len() {
+        if s.axes[i].name != p.name && p.name != "axis$i" { continue }
+        if s.displays(i) { fail unclear("axis ${p.name} is on the screen; use --center or --view") }
+        let at = std.num.parse_u64(v) ?? fail unclear("--${p.name} takes a slice from 0 to ${s.axes[i].len - 1}, not '$v'")
+        if at >= s.axes[i].len { fail unclear("--${p.name} $at is past the last slice, ${s.axes[i].len - 1}") }
+        return .Axis { axis: i, at }
+    }
+    let to: Setting = match p.name {
+        "name" => .Name { text: v.clone() },
+        "visible" => .Visible { on: match v { "on" | "yes" | "true" | "1" => true, "off" | "no" | "false" | "0" => false, _ => fail unclear("--visible takes on or off") } },
+        "opacity" => .Opacity { x: number(v, p.name)? },
+        "gamma" => .Gamma { x: number(v, p.name)? },
+        "blending" => {
+            if !(blendings().contains(v)) { fail unclear("--blending takes one of ${list(blendings())}") }
+            .Blending { name: v.clone() }
+        },
+        "contrast" => {
+            let (lo, hi) = pair(v, p.name)?
+            if lo > hi { fail unclear("--contrast takes the lower limit first") }
+            .Limits { lo, hi }
+        },
+        "colormap" => {
+            if color(v) is .Some(rgb) { .Tint { rgb } } else {
+                if !(colormap_names().contains(v)) { fail unclear("--colormap takes a color like #ff8800 or one of ${list(colormap_names())}") }
+                .Colormap { name: v.clone() }
+            }
+        },
+        "interpolation" => .Linear { on: match v { "linear" => true, "nearest" => false, _ => fail unclear("--interpolation takes nearest or linear") } },
+        _ => {
+            let sliders = ""
+            for i in 0..s.axes.len() { if !s.displays(i) { sliders.push(", ${s.axes[i].name}") } }
+            fail unclear("there is no --${p.name}; the choices are $SETTINGS$sliders")
+        },
+    }
+    let l = s.layers[s.chosen()?]
+    .Set { layer: l.id, to }
+}
+
+priv fn list(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push(names[i])
+    }
+    move out
+}
+
+priv fn number(text: str, name: str) -> f64 fails { Unclear } {
+    let x = std.num.parse_f64(text) ?? fail unclear("--$name takes a number, not '$text'")
+    if !x.is_finite() { fail unclear("--$name takes a finite number") }
+    x
+}
+
+priv fn pair(text: str, name: str) -> (f64, f64) fails { Unclear } {
+    let out: Vec<f64> = []
+    for part in text.split(",") { out.push(number(part.trim(), name)?) }
+    if out.len() != 2 { fail unclear("--$name takes two numbers, as in --$name 100,200") }
+    (out[0], out[1])
+}
+
+/// `#rrggbb`.
+priv fn color(text: str) -> Option<u32> {
+    let raw: [u8] = text
+    if raw.len() != 7 || raw[0] != 35 { return .None }
+    let out: u32 = 0
+    for i in 1u64..7 {
+        let c = raw[i].to_u32()
+        let digit = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return .None }
+        out = out * 16 + digit
+    }
+    .Some(out)
+}
+
+priv fn Scene.chosen(s: Scene) -> u64 fails { Unclear } {
+    s.find(s.selected) ?? fail unclear("no layer is selected; add --layer")
+}
+
+/// The id of the layer called `text`, by id, name, or an unmistakable part of the name.
+priv fn Scene.named(s: Scene, text: str) -> u64 fails { Unclear } {
+    let id = std.num.parse_u64(text) ?? 0
+    if s.find(id) is .Some(_) { return id }
+    let hits: Vec<u64> = []
+    for l in s.layers {
+        if l.name == text { return l.id }
+        if l.name.contains(text) { hits.push(l.id) }
+    }
+    if hits.len() == 1 { return hits[0] }
+    fail unclear(if hits.len() == 0 { "no layer is called '$text'" } else { "${hits.len()} layers match '$text'; use the number" })
+}
+
+/// The order that puts two axes on the screen, as in `zx` or `z,x`: rows first.
+priv fn Scene.facing(s: Scene, text: str) -> Vec<u64> fails { Unclear } {
+    let n = s.axes.len()
+    let out: Vec<u64> = []
+    let names: Vec<str> = []
+    if text.contains(",") { for part in text.split(",") { names.push(part.trim().clone()) } } else {
+        for c in text.chars() {
+            let name = ""
+            std.text.push_char(mut name, c)
+            names.push(name)
+        }
+    }
+    let shown: Vec<u64> = []
+    for name in names {
+        for i in 0..n { if s.axes[i].name == name && !(shown.contains(i)) { shown.push(i) } }
+    }
+    if names.len() != 2 || shown.len() != 2 {
+        let all = ""
+        for i in 0..n { all.push(if i > 0 { ", ${s.axes[i].name}" } else { s.axes[i].name.clone() }) }
+        fail unclear("--view takes two of the axes $all, rows first, as in --view y,x")
+    }
+    for i in 0..n { if !(shown.contains(i)) { out.push(i) } }
+    out.append_move(move shown)
+    move out
+}
+
+// ── Describing ──────────────────────────────────────────────────────────────────────────────
+
+/// A number as a person would write it, with about five significant digits.
+pub fn brief(x: f64) -> str {
+    if x == std.f64.round(x) && std.f64.abs(x) < 1.0e15 { return "${x.to_i64()}" }
+    if !x.is_finite() { return "$x" }
+    let digits: u8 = 5
+    let size = std.f64.abs(x)
+    while digits > 0 && size >= 1.0 {
+        size = size / 10.0
+        digits -= 1
+    }
+    if std.f64.abs(x) < 0.001 { return "$x" }
+    let out = ""
+    std.text.push_f64_trimmed(mut out, x, std.num.max(digits, 1))
+    move out
+}
+
+/// What a viewer shows, in words. `value` is what the pointer stands on.
+pub fn Viewer.report(v: Viewer, value: str) -> str {
+    let s = v.replica.scene
+    let out = "${s.title}\n"
+    if s.layers.len() == 0 { return "${out}no layers\n" }
+    let (row, col) = s.across()
+    let (r0, r1) = v.visible(row)
+    let (c0, c1) = v.visible(col)
+    out.push("view: ${s.axes[row].name} down $r0..$r1, ${s.axes[col].name} across $c0..$c1, zoom ${brief(v.percent())}%")
+    if s.camera.home { out.push(" (fit)") }
+    out.push("\n")
+    for i in 0..s.axes.len() {
+        if s.displays(i) || s.axes[i].len < 2 { continue }
+        out.push("slider ${s.axes[i].name}: ${s.axes[i].at} of 0..${s.axes[i].len - 1}\n")
+    }
+    if value.len() > 0 { out.push("pointer: $value\n") }
+    out.push("layers, top first (* selected):\n")
+    for k in 0..s.layers.len() {
+        let l = s.layers[s.layers.len() - 1 - k]
+        out.push("${if l.id == s.selected { "*" } else { " " }} ${l.id} ${l.name}: ${l.about}")
+        if !l.visible { out.push(", hidden") }
+        if l.limits is .Some(w) { out.push(", contrast ${brief(w.lo)},${brief(w.hi)}") }
+        if l.raster is .Some(r) && r.comps == 1 {
+            out.push(", colormap ${if l.colormap == "custom" { "#${hex(l.tint)}" } else { l.colormap.clone() }}")
+        }
+        if l.gamma != 1.0 { out.push(", gamma ${brief(l.gamma)}") }
+        if l.opacity != 1.0 { out.push(", opacity ${brief(l.opacity)}") }
+        out.push(", ${l.blending}\n")
+    }
+    move out
+}
+
+priv fn hex(rgb: u32) -> str {
+    let raw: Vec<u8> = []
+    raw.push_hex(rgb.to_u64(), 6, .Lower)
+    std.text.from_utf8_lossy(raw)
+}
+
+/// The first and last step of an axis on screen that the window shows.
+priv fn Viewer.visible(v: Viewer, axis: u64) -> (u64, u64) {
+    let s = v.replica.scene
+    let eye = s.eye(v.canvas)
+    let (y0, x0) = eye.world(v.canvas, 0.0, 0.0)
+    let (y1, x1) = eye.world(v.canvas, v.canvas.wide / v.canvas.ratio, v.canvas.high / v.canvas.ratio)
+    let (row, _) = s.across()
+    let a = s.axes[axis]
+    let (lo, hi) = if axis == row { (y0, y1) } else { (x0, x1) }
+    (nearest((lo - a.origin) / a.step, a.len), nearest((hi - a.origin) / a.step, a.len))
+}

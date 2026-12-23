@@ -5,14 +5,22 @@
 // FOLDER holds the images tests/browser_images.py wrote. Needs Playwright with Chromium.
 
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
 const [binary, folder, screenshot] = process.argv.slice(2)
 
+// The notes of these servers stay away from the viewers of whoever runs the tests.
+const scratch = mkdtempSync(join(tmpdir(), 'vein-'))
+const env = { ...process.env, XDG_RUNTIME_DIR: scratch }
+
 async function serve(...args) {
-  const child = spawn(binary, ['show', ...args])
+  const child = spawn(binary, ['show', ...args], { env })
   let text = ''
   const url = await new Promise((done, fail) => {
     child.stdout.on('data', (data) => {
@@ -22,7 +30,10 @@ async function serve(...args) {
     child.stderr.on('data', (data) => (text += data))
     child.on('exit', () => fail(new Error(text)))
   })
-  return { url, stop: () => child.kill() }
+  const port = new URL(url).port
+  /** Runs `vein look` or `vein set` on this server, as an agent would. */
+  const vein = async (command, ...words) => (await promisify(execFile)(binary, [command, ...words, '--session', port], { env })).stdout
+  return { url, vein, port, stop: () => child.kill() }
 }
 
 const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] })
@@ -203,17 +214,123 @@ await check('a large image across tiles, levels and pixel densities', ['large.ti
 
 await check('the API needs the token', ['ramp.tif'], async (page, server) => {
   const base = new URL('/', server.url).href
-  for (const path of ['api/meta', 'api/range/0', 'api/tile/0/0/0/0?i=0']) {
+  for (const path of ['api/scene', 'api/events', 'api/look', 'api/tile/1/0/0/0?c=1,2&i=0,0,0']) {
     assert.equal((await fetch(base + path)).status, 401, path)
     assert.equal((await fetch(base + path, { headers: { Authorization: 'Bearer nope' } })).status, 401, path)
   }
   const token = new URL(server.url).searchParams.get('token')
   const ask = (path) => fetch(base + path, { headers: { Authorization: `Bearer ${token}` } })
-  assert.equal((await ask('api/tile/0/0/0/0?i=0')).status, 200)
-  for (const path of ['tile/9/0/0/0?i=0', 'tile/0/99/0/0?i=0', 'tile/0/0/50/0?i=0', 'tile/0/0/0/0?i=9', 'tile/0/0/0/0', 'tile/0/0/0/x?i=0', 'tile/0/0/99999999999999999999/0?i=0', 'range/7', 'range/0?i=1,2']) {
+  assert.equal((await ask('api/tile/1/0/0/0?c=1,2&i=0,0,0')).status, 200)
+  const at = 'c=1,2&i=0,0,0'
+  for (const path of [`tile/9/0/0/0?${at}`, `tile/0/0/0/0?${at}`, `tile/1/99/0/0?${at}`, `tile/1/0/50/0?${at}`, 'tile/1/0/0/0?c=1,2&i=9,0,0', 'tile/1/0/0/0?c=1,1&i=0,0,0', 'tile/1/0/0/0?c=1,7&i=0,0,0', 'tile/1/0/0/0?i=0,0,0', 'tile/1/0/0/0', `tile/1/0/0/x?${at}`, `tile/1/0/99999999999999999999/0?${at}`]) {
     assert.equal((await ask(`api/${path}`)).status, 422, path)
   }
-  await page.evaluate(() => sessionStorage.clear())
+  const post = (path, body, bearer = token) => fetch(base + path, { method: 'POST', body, headers: { Authorization: `Bearer ${bearer}` } })
+  for (const path of ['api/edit', 'api/set', 'api/contrast/1']) assert.equal((await post(path, '{}', 'nope')).status, 401, path)
+  for (const [path, body] of [['api/edit', 'x'], ['api/edit', '{}'], ['api/set', '[1]'], ['api/contrast/7', '']]) assert.equal((await post(path, body)).status, 422, path)
+})
+
+/** Compares a screenshot of the canvas with a picture from `vein look`. */
+async function compare(page, server, name) {
+  const mine = await page.locator('#view').screenshot()
+  const path = join(scratch, `${name}.png`)
+  const words = await server.vein('look', '-o', path)
+  const [worst, off] = await page.evaluate(async (pictures) => {
+    const [a, b] = await Promise.all(pictures.map(async (data) => {
+      const image = new Image()
+      image.src = `data:image/png;base64,${data}`
+      await image.decode()
+      const c = new OffscreenCanvas(image.width, image.height).getContext('2d')
+      c.drawImage(image, 0, 0)
+      return c.getImageData(0, 0, image.width, image.height).data
+    }))
+    if (a.length !== b.length) return [999, 1]
+    const gaps = a.map((x, i) => Math.abs(x - b[i]))
+    return [gaps.reduce((x, y) => Math.max(x, y)), gaps.filter((x) => x > 1).length / gaps.length]
+  }, [mine.toString('base64'), readFileSync(path).toString('base64')])
+  assert.ok(off < 0.001, `${name}: ${(off * 100).toFixed(2)}% of the picture differs, by up to ${worst}`)
+  return words
+}
+
+await check('look sees what the browser shows', ['channels.zarr', 'ramp.tif', 'rgb.png', 'float.tif'], async (page, server) => {
+  await settled(page)
+  await compare(page, server, 'all')
+  for (const [name, ...words] of [
+    ['zoomed', '--layer', 'ramp', '--colormap', 'turbo', '--contrast', '1000,3000', '--zoom', '730', '--center', '301.5,402.25'],
+    ['linear', '--interpolation', 'linear', '--gamma', '0.4', '--opacity', '0.7'],
+    ['minimum', '--layer', 'rgb', '--blending', 'minimum', '--zoom', 'fit'],
+    ['side', '--layer', 'ramp', '--view', '0,x', '--blending', 'opaque', '--colormap', '#30ff80'],
+  ]) {
+    await server.vein('set', ...words)
+    await settled(page)
+    await compare(page, server, name)
+  }
+})
+
+await check('two browsers and an agent share one view', ['ramp.tif'], async (page, server) => {
+  const other = await (await browser.newContext({ viewport: { width: 900, height: 600 } })).newPage()
+  await other.goto(server.url)
+  await settled(page)
+  await settled(other)
+  await page.keyboard.press('ArrowRight')
+  await set(page, '#colormap', 'magma')
+  await settled(other)
+  assert.equal(await other.textContent('.axis output'), '3 / 4')
+  assert.equal(await other.inputValue('#colormap'), 'magma')
+  await server.vein('set', '--0', '1', '--contrast', '5,1500', '--name', 'agent was here')
+  for (const p of [page, other]) {
+    await settled(p)
+    assert.equal(await p.textContent('.axis output'), '1 / 4')
+    assert.equal(await p.inputValue('#high-number'), '1500')
+    assert.equal(await p.textContent('#about-name'), 'agent was here')
+  }
+  const { index, value } = await probe(page, 400, 300)
+  const words = await compare(page, server, 'shared')
+  assert.match(words, /slider 0: 1 of 0\.\.4/)
+  assert.ok(words.includes(`pointer: agent was here [${index.join(', ')}]: ${value}`), words)
+  await assert.rejects(server.vein('set', '--0', '9'), /past the last slice/)
+  // Dragging in one window moves the other.
+  const before = await probe(other, 300, 200)
+  const box = await page.locator('#view').boundingBox()
+  await page.mouse.move(box.x + 300, box.y + 300)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 200, box.y + 250, { steps: 20 })
+  await page.mouse.up()
+  await settled(other)
+  assert.notDeepEqual((await probe(other, 300, 200)).index, before.index)
+  await page.keyboard.press('Delete')
+  await other.waitForFunction(() => !document.querySelector('#layers li'))
+  await other.context().close()
+})
+
+await check('a page that lost its connection catches up', ['ramp.tif'], async (page, server) => {
+  // Like a tunnel that goes down: open streams break and new requests fail.
+  await page.addInitScript(() => {
+    const real = window.fetch
+    let line = new AbortController()
+    window.drop = () => {
+      window.offline = true
+      line.abort()
+      line = new AbortController()
+    }
+    window.fetch = (path, options) => (window.offline ? Promise.reject(new TypeError('offline')) : real(path, { ...options, signal: line.signal }))
+  })
+  await page.reload()
+  await settled(page)
+  await page.evaluate(() => window.drop())
+  await page.keyboard.press('ArrowRight')
+  await server.vein('set', '--colormap', 'viridis', '--opacity', '0.5')
+  await page.waitForTimeout(400)
+  assert.match(await page.textContent('#trouble'), /no connection/)
+  await page.evaluate(() => (window.offline = false))
+  await page.waitForFunction(() => document.querySelector('#trouble').textContent === '')
+  await settled(page)
+  await page.waitForTimeout(300)
+  assert.match(await server.vein('look', '-o', join(scratch, 'x.png')), /slider 0: 3 of/)
+  assert.equal(await page.inputValue('#colormap'), 'viridis')
+  await server.vein('set', '--0', '0')
+  await settled(page)
+  assert.equal(await page.textContent('.axis output'), '0 / 4')
 })
 
 await browser.close()

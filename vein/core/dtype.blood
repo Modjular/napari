@@ -7,7 +7,7 @@ pub const TILE: u64 = 512
 
 /// A sample type WebGL2 has a texture format for. Wider or rarer source types are converted to
 /// one of these before they leave the server.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Dtype { U8, I8, U16, I16, U32, I32, F32 }
 
 pub fn Dtype.size(d: Dtype) -> u64 {

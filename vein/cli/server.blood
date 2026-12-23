@@ -1,52 +1,70 @@
-/// The HTTP side: the viewer's static files, and an API that hands out image tiles.
+/// The HTTP side: the viewer's static files, and an API that hands out tiles and keeps everyone's
+/// scene the same.
 namespace vein.server
 
-priv const ROUTE_INDEX: u32 = 1
-priv const ROUTE_APP: u32 = 2
-priv const ROUTE_STYLE: u32 = 3
-priv const ROUTE_WASM: u32 = 4
-priv const ROUTE_META: u32 = 5
-priv const ROUTE_TILE: u32 = 6
-priv const ROUTE_RANGE: u32 = 7
+priv const ROUTE_PAGE: u32 = 1
+priv const ROUTE_FILE: u32 = 2
+priv const ROUTE_SCENE: u32 = 3
+priv const ROUTE_EVENTS: u32 = 4
+priv const ROUTE_EDIT: u32 = 5
+priv const ROUTE_SET: u32 = 6
+priv const ROUTE_CONTRAST: u32 = 7
+priv const ROUTE_LOOK: u32 = 8
+priv const ROUTE_TILE: u32 = 9
 
 /// Requests that may wait for a worker before the server answers 503.
 priv const QUEUE: u64 = 256
-/// The largest tile is 512 by 512 pixels of four 4-byte samples.
-priv const MAX_RESPONSE: u64 = 8 << 20
+/// Room for a picture of a 4K window that does not compress.
+priv const MAX_RESPONSE: u64 = 64 << 20
+priv const MAX_REQUEST: u64 = 16 << 20
+/// Keeps tunnels from closing an idle event stream.
+priv const HEARTBEAT_MS: u64 = 15000
 
-/// Everything a request handler reads.
-pub struct Site { pub meta: str, pub token: str }
-
-priv layer Pages: http.Exchange {
+priv layer Pages: http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add_with_plan(http.Method.Get, "/", ROUTE_INDEX, http.BodyPlan.Discard)?
-        b.add_with_plan(http.Method.Get, "/app.js", ROUTE_APP, http.BodyPlan.Discard)?
-        b.add_with_plan(http.Method.Get, "/style.css", ROUTE_STYLE, http.BodyPlan.Discard)?
-        b.add_with_plan(http.Method.Get, "/vein.wasm", ROUTE_WASM, http.BodyPlan.Discard)?
-        b.add_with_plan(http.Method.Get, "/api/meta", ROUTE_META, http.BodyPlan.Worker {})?
-        b.add_with_plan(http.Method.Get, "/api/tile/{layer}/{level}/{ty}/{tx}", ROUTE_TILE, http.BodyPlan.Worker {})?
-        b.add_with_plan(http.Method.Get, "/api/range/{layer}", ROUTE_RANGE, http.BodyPlan.Worker {})?
+        let work = http.BodyPlan.Worker { max_bytes: .Some(MAX_REQUEST) }
+        b.add_with_plan(http.Method.Get, "/", ROUTE_PAGE, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/{file}", ROUTE_FILE, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/api/scene", ROUTE_SCENE, work)?
+        b.add_with_plan(http.Method.Get, "/api/events", ROUTE_EVENTS, work)?
+        b.add_with_plan(http.Method.Post, "/api/edit", ROUTE_EDIT, work)?
+        b.add_with_plan(http.Method.Post, "/api/set", ROUTE_SET, work)?
+        b.add_with_plan(http.Method.Post, "/api/contrast/{layer}", ROUTE_CONTRAST, work)?
+        b.add_with_plan(http.Method.Get, "/api/look", ROUTE_LOOK, work)?
+        b.add_with_plan(http.Method.Get, "/api/tile/{layer}/{level}/{ty}/{tx}", ROUTE_TILE, work)?
     }
 
     /// The viewer itself is not secret, so its files need no token.
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let r = match meta.route_id {
-            ROUTE_INDEX => http.Response.text(200, vein.assets.INDEX.clone()).with_content_type("text/html; charset=utf-8")
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let name = if meta.route_id == ROUTE_PAGE { "index.html" } else if meta.route_id == ROUTE_FILE { req.param(0) ?? "" } else { "" }
+        let r = if vein.assets.file(name) is .Some(body) {
+            http.Response.bytes(200, move body).with_content_type(type_of(name))
                 .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-                .with_header("Referrer-Policy", "no-referrer"),
-            ROUTE_APP => http.Response.text(200, vein.assets.APP.clone()).with_content_type("text/javascript; charset=utf-8"),
-            ROUTE_STYLE => http.Response.text(200, vein.assets.STYLE.clone()).with_content_type("text/css; charset=utf-8"),
-            ROUTE_WASM => http.Response.bytes(200, vein.assets.WASM.to_vec()).with_content_type("application/wasm"),
-            _ => http.Response.status(meta.match_status),
-        }
+                .with_header("Referrer-Policy", "no-referrer")
+        } else { http.Response.status(if name.len() > 0 { 404 } else { meta.match_status }) }
         http.Outcome.Reply(r.with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff"))
+    }
+
+    /// An event stream is open only from here on, so this is the earliest it can follow the edits.
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if meta.route_id == ROUTE_EVENTS && head.status == 200 { let _ = http.SseHub.subscribe(meta.conn_id, vein.TOPIC) }
     }
 }
 
-priv layer Api(lib: vein.Library, site: Site): http.WorkerHandler needs { std.sys.Fs } {
+priv fn type_of(name: str) -> str {
+    if name.ends_with(".html") { return "text/html; charset=utf-8" }
+    if name.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if name.ends_with(".css") { return "text/css; charset=utf-8" }
+    if name.ends_with(".wasm") { "application/wasm" } else { "application/octet-stream" }
+}
+
+priv layer Api(session: vein.Session, token: str): http.WorkerHandler needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if !authorized(req, site.token) { return http.Outcome.Reply(http.Response.status(401)) }
-        let r = try { answer(lib, site, meta.route_id, req)? } catch {
+        if !authorized(req, token) { return http.Outcome.Reply(http.Response.status(401)) }
+        if meta.route_id == ROUTE_EVENTS {
+            return http.Outcome.Sse { head: http.ResponseHead.new(200), config: http.SseConfig { max_queue_bytes: 8 << 20, heartbeat_ms: HEARTBEAT_MS } }
+        }
+        let r = try { answer(session, meta.route_id, req)? } catch {
             vein.Bad { message } => http.Response.text(422, message),
         }
         http.Outcome.Reply(r.with_header("X-Content-Type-Options", "nosniff"))
@@ -57,26 +75,48 @@ priv fn authorized(req: http.Request, token: str) -> bool {
     if req.bearer() is .Some(given) { std.crypto.ct_eq(given, token) } else { false }
 }
 
-priv fn answer(lib: vein.Library, site: Site, route: u32, req: http.Request) -> http.Response
-    needs { std.sys.Fs } fails { vein.Bad }
+priv fn answer(s: vein.Session, route: u32, req: http.Request) -> http.Response
+    needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { vein.Bad }
 {
-    if route == ROUTE_META {
-        return http.Response.text(200, site.meta.clone()).with_content_type("application/json").with_header("Cache-Control", "no-store")
+    if route == ROUTE_TILE {
+        let level = number(req.param(1))?
+        let plane = cut_of(s, req)?
+        let tile = s.lib.tile(plane, level, number(req.param(2))?, number(req.param(3))?)?
+        return http.Response.bytes(200, move tile.bytes).with_header("Cache-Control", "private, max-age=86400, immutable")
     }
-    let layer = number(req.param(0))?
-    let index = position(req)?
-    if route == ROUTE_RANGE {
-        let (lo, hi): (f64, f64) = if index is .Some(at) {
-            let found = lib.plane_range(layer, at)?
-            if found is .Some((a, b)) { vein.widen(a, b) } else { (0.0, 1.0) }
-        } else {
-            if layer >= lib.layers.len() { fail vein.Bad { message: "no such layer" } }
-            lib.first_range(layer)?
-        }
-        return http.Response.json(200, vein.core.Window { lo, hi }).with_header("Cache-Control", "no-store")
+    let r = match route {
+        ROUTE_SCENE => http.Response.json(200, s.now()),
+        ROUTE_EDIT => {
+            let change: vein.Change = body(req)?
+            s.change(change.client, change.edits)
+            http.Response.status(204)
+        },
+        ROUTE_SET => {
+            let phrases: Vec<vein.core.Phrase> = body(req)?
+            s.obey(phrases)?
+            http.Response.status(204)
+        },
+        ROUTE_CONTRAST => {
+            s.fit_contrast(number(req.param(0))?, query(req, "slice")? is .Some(_))?
+            http.Response.status(204)
+        },
+        _ => {
+            // The words, a zero byte, and the PNG.
+            let picture = s.look()?
+            let raw: [u8] = picture.report
+            let out = raw.to_vec()
+            out.push(0)
+            out.append_move(move picture.png)
+            http.Response.bytes(200, out)
+        },
     }
-    let tile = lib.tile(layer, number(req.param(1))?, index ?? [], number(req.param(2))?, number(req.param(3))?)?
-    http.Response.bytes(200, move tile.bytes).with_header("Cache-Control", "private, max-age=86400, immutable")
+    r.with_header("Cache-Control", "no-store")
+}
+
+priv fn body<T: std.Json>(req: http.Request) -> T fails { vein.Bad } {
+    let text = std.bytes.to_str(req.body_bytes()) catch { _ => fail vein.Bad { message: "the body is not UTF-8" } }
+    let value: T = std.json.decode(text) catch { _ => fail vein.Bad { message: "the body is not what this address takes" } }
+    move value
 }
 
 priv fn number(text: Option<str>) -> u64 fails { vein.Bad } {
@@ -86,13 +126,21 @@ priv fn number(text: Option<str>) -> u64 fails { vein.Bad } {
     n
 }
 
-/// The `i=3,0` query parameter: a position on every slider axis.
-priv fn position(req: http.Request) -> Option<Vec<u64>> fails { vein.Bad } {
-    let query = std.bytes.to_str(req.query()) catch { _ => fail vein.Bad { message: "the query is not UTF-8" } }
-    for part in query.split("&") {
-        if part.starts_with("i=") { return .Some(numbers(part.replace("i=", ""))?) }
+/// One query parameter.
+priv fn query(req: http.Request, name: str) -> Option<str> fails { vein.Bad } {
+    let all = std.bytes.to_str(req.query()) catch { _ => fail vein.Bad { message: "the query is not UTF-8" } }
+    for part in all.split("&") {
+        if part.starts_with("$name=") { return .Some(part.replace("$name=", "")) }
     }
     .None
+}
+
+/// `i=3,0,0` is a position on every axis of a layer; `c=1,2` the axes that are rows and columns.
+priv fn cut_of(s: vein.Session, req: http.Request) -> vein.Plane fails { vein.Bad } {
+    let index = numbers(query(req, "i")? ?? "")?
+    let across = numbers(query(req, "c")? ?? "")?
+    if across.len() != 2 { fail vein.Bad { message: "expected two axes in c" } }
+    s.lib.plane(number(req.param(0))?, across[0], across[1], index)?
 }
 
 priv fn numbers(text: str) -> Vec<u64> fails { vein.Bad } {
@@ -111,10 +159,10 @@ pub fn open_pool(workers: u64) -> http.WorkerPool needs { std.tasks.Tasks } fail
 }
 
 /// Serves until the process is stopped.
-pub fn run(move srv: http.BoundServer, pool: http.WorkerPool, lib: vein.Library, site: Site)
-    needs { std.sys.Host, std.tasks.Tasks } fails { vein.Bad }
+pub fn run(move srv: http.BoundServer, pool: http.WorkerPool, session: vein.Session, token: str)
+    needs { http.SseHub, std.sys.Host, std.tasks.Tasks } fails { vein.Bad }
 {
-    let fault: str = provide { http.SseHub.None, Api(lib, site) } {
+    let fault: str = provide { Api(session, token) } {
         scope {
             let tasks = fork { pool.run() }
             defer pool.close()

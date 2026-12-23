@@ -1,0 +1,177 @@
+/// Pictures of a session without a browser: the same viewer that runs in the page plans the frame,
+/// and this file does in software what the shader in `web/static/gpu.js` does. Keep them alike.
+namespace vein
+
+/// What `vein look` returns: a PNG and the same view in words.
+pub struct Picture { pub report: str, pub png: Vec<u8> }
+
+/// The stand-in for a stage's textures.
+priv struct Shelf { stage: u64, sheet: vein.core.Sheet, tiles: Vec<Vec<u8>> }
+
+/// Draws what somebody at the shared window sees.
+pub fn Session.look(s: Session) -> Picture needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    for l in s.now().scene.layers { if l.visible && l.raster is .Some(_) { s.fit_contrast(l.id, false)? } }
+    let v = vein.core.Viewer.new(s.now().scene.clone())
+    let frame = v.frame(0.0)
+    let shelves: Vec<Shelf> = []
+    for stage in frame.stages {
+        let sheet = v.sheet(stage) ?? continue
+        shelves.push(Shelf { stage, tiles: Vec.filled<Vec<u8>>(sheet.slots, []), sheet })
+    }
+    while frame.busy && frame.loads.len() > 0 {
+        for want in frame.loads {
+            let at = place_of(shelves, want.stage) ?? continue
+            let tile = try { s.lib.tile(s.lib.plane(want.layer, want.row, want.col, want.index)?, want.level, want.ty, want.tx)? }
+            let ok = tile is .Ok(_)
+            if move tile is .Ok(t) { shelves[at].tiles[want.slot] = move t.bytes }
+            v.loaded(want.id, ok)
+        }
+        frame = v.frame(0.0)
+    }
+    let (w, h) = (v.canvas.wide.to_u64(), v.canvas.high.to_u64())
+    let out = Vec.zeroed_u8(w * h * 4)
+    for i in 0..w * h { out[i * 4 + 3] = 255 }
+    for i in 0..frame.draws.len() {
+        let d = frame.draws[i]
+        let at = place_of(shelves, d.stage) ?? continue
+        let n = v.replica.scene.find(d.layer) ?? continue
+        let table = if v.stage(d.stage) is .Some(t) { v.stages[t].page_table().to_vec() } else { continue }
+        paint(d, shelves[at], table, v.replica.scene.layers[n].colors(), i == 0, mut out, w)
+    }
+    let value = if frame.probe is .Some(p) { "${p.label}${reading(p, shelves)}" } else { "" }
+    let png = image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }) catch { _ => fail bad("could not write the picture") }
+    Picture { report: v.report(value), png }
+}
+
+priv fn place_of(shelves: [Shelf], stage: u64) -> Option<u64> {
+    for i in 0..shelves.len() { if shelves[i].stage == stage { return .Some(i) } }
+    .None
+}
+
+/// The value under the pointer, as the status bar shows it.
+priv fn reading(p: vein.core.Probe, shelves: [Shelf]) -> str {
+    let slot = p.slot ?? return ""
+    let at = place_of(shelves, p.stage) ?? return ""
+    let comps = shelves[at].sheet.comps
+    let out = if p.mean { ": ≈ " } else { ": " }
+    for c in 0..comps {
+        if c > 0 { out.push(", ") }
+        out.push(vein.core.brief(value_at(shelves[at].tiles[slot], (p.y * p.w + p.x) * comps + c, shelves[at].sheet.dtype)))
+    }
+    move out
+}
+
+/// Draws one layer over the picture.
+priv fn paint(d: vein.core.Draw, shelf: Shelf, table: [u8], colors: [u8], bottom: bool, mut out: Vec<u8>, w: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w * 4, |y: u64, mut row: [u8]| -> () {
+        let brush = Brush { d, shelf, table, colors }
+        let fy = place(d.off_y, y, d.step_y)
+        for x in 0..w {
+            let ink = brush.at(fy, place(d.off_x, x, d.step_x)) ?? continue
+            for c in 0u64..3 {
+                let old = row[x * 4 + c].to_f64() / 255.0
+                // Like napari, the bottom layer never mixes with the canvas behind it.
+                let new = match d.blending {
+                    "opaque" => ink[c],
+                    "minimum" => if bottom { ink[c] } else { std.num.min(old, ink[c]) },
+                    "additive" => ink[c] * ink[3] + old,
+                    _ => ink[c] * ink[3] + old * (1.0 - ink[3]),
+                }
+                row[x * 4 + c] = std.f64.round(std.num.clamp(new, 0.0, 1.0) * 255.0).to_u8()
+            }
+        }
+    })
+}
+
+/// Where the middle of screen pixel `i` lies, with the shader's 32 bits so that ties between two
+/// samples fall the same way.
+priv fn place(off: f64, i: u64, step: f64) -> f64 { (off.to_f32() + (i.to_f32() + 0.5) * step.to_f32()).to_f64() }
+
+/// The inputs of the shader.
+@derive(Copy)
+priv struct Brush {
+    d: view vein.core.Draw,
+    shelf: view Shelf,
+    table: [u8],
+    colors: [u8],
+}
+
+/// The color and opacity at a position in pixels from the tile corner `base`, or `None` where the
+/// layer has nothing.
+priv fn Brush.at(b: Brush, fy: f64, fx: f64) -> Option<[f64; 4]> {
+    let levels: [vein.core.Level] = b.shelf.sheet.levels
+    let here = levels[b.d.level]
+    let y = b.d.base_y.to_f64() + fy
+    let x = b.d.base_x.to_f64() + fx
+    if y < 0.0 || x < 0.0 || y >= here.h.to_f64() || x >= here.w.to_f64() { return .None }
+    let found = b.look(b.d.level, y, x)
+    if found is .None {
+        let (full_y, full_x) = (y * here.fy, x * here.fx)
+        for k in b.d.level + 1..levels.len() {
+            found = b.look(k, full_y / levels[k].fy, full_x / levels[k].fx)
+            if found is .Some(_) { break }
+        }
+        for back in 1u64..3 {
+            if found is .Some(_) || back > b.d.level { break }
+            let k = b.d.level - back
+            found = b.look(k, full_y / levels[k].fy, full_x / levels[k].fx)
+        }
+    }
+    let v = found ?? return .None
+    if v[0] != v[0] { return .None }
+    let comps = b.shelf.sheet.comps
+    let ink: [f64; 4] = [0.0, 0.0, 0.0, b.d.opacity]
+    for c in 0..std.num.min(comps, 3) {
+        let t = std.num.clamp((v[c] - b.d.lo) / std.num.max(b.d.hi - b.d.lo, 1.0e-30), 0.0, 1.0)
+        ink[c] = if b.d.gamma == 1.0 { t } else { std.f64.pow(t, b.d.gamma) }
+    }
+    if comps == 4 { ink[3] = b.d.opacity * std.num.clamp(v[3] / full(b.shelf.sheet.dtype), 0.0, 1.0) }
+    if comps > 1 { return .Some(ink) }
+    // Between two colors of the table, as a linear texture filter does it.
+    let at = ink[0] * 255.0
+    let i = std.num.min(at.to_u64(), 254)
+    let share = at - i.to_f64()
+    for c in 0u64..3 { ink[c] = (b.colors[i * 4 + c].to_f64() * (1.0 - share) + b.colors[i * 4 + 4 + c].to_f64() * share) / 255.0 }
+    .Some(ink)
+}
+
+/// The value that means opaque.
+priv fn full(d: vein.core.Dtype) -> f64 { match d { .U8 => 255.0, .U16 => 65535.0, _ => 1.0 } }
+
+/// The value at a position of a level, or `None` while its tile is missing.
+priv fn Brush.look(b: Brush, level: u64, y: f64, x: f64) -> Option<[f64; 4]> {
+    let k = b.shelf.sheet.levels[level]
+    let bottom = (k.h - 1).to_f64()
+    let right = (k.w - 1).to_f64()
+    if b.d.linear {
+        let (y0, x0) = (std.f64.floor(y - 0.5), std.f64.floor(x - 0.5))
+        let (wy, wx) = (y - 0.5 - y0, x - 0.5 - x0)
+        let mix: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let whole = true
+        for corner in 0u64..4 {
+            let (dy, dx) = ((corner / 2).to_f64(), (corner % 2).to_f64())
+            let .Some(v) = b.pixel(level, std.num.clamp(y0 + dy, 0.0, bottom).to_u64(), std.num.clamp(x0 + dx, 0.0, right).to_u64()) else {
+                whole = false
+                break
+            }
+            let share = (if corner / 2 == 1 { wy } else { 1.0 - wy }) * (if corner % 2 == 1 { wx } else { 1.0 - wx })
+            for c in 0u64..4 { mix[c] = mix[c] + v[c] * share }
+        }
+        if whole { return .Some(mix) }
+    }
+    b.pixel(level, std.num.clamp(std.f64.floor(y), 0.0, bottom).to_u64(), std.num.clamp(std.f64.floor(x), 0.0, right).to_u64())
+}
+
+priv fn Brush.pixel(b: Brush, level: u64, y: u64, x: u64) -> Option<[f64; 4]> {
+    let entry = ((level * vein.core.TABLE + y / vein.core.TILE % vein.core.TABLE) * vein.core.TABLE + x / vein.core.TILE % vein.core.TABLE) * 2
+    let slot = b.table[entry].to_u64() | (b.table[entry + 1].to_u64() << 8)
+    if slot == 0 { return .None }
+    let comps = b.shelf.sheet.comps
+    let k = b.shelf.sheet.levels[level]
+    let left = x / vein.core.TILE * vein.core.TILE
+    let row = std.num.min(k.w - left, vein.core.TILE)
+    let at = (y % vein.core.TILE * row + x - left) * comps
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for c in 0..comps { out[c] = value_at(b.shelf.tiles[slot - 1], at + c, b.shelf.sheet.dtype) }
+    .Some(out)
+}

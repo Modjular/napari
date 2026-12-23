@@ -1,0 +1,96 @@
+/// What everyone who looks at the same images shares. The scene here is the true one: browsers and
+/// commands send edits, and each accepted batch goes out to all of them in the same order.
+namespace vein
+
+/// The event stream every browser follows.
+pub const TOPIC: str = "edits"
+
+pub struct Session {
+    pub lib: Library,
+    /// Differs every time, so a browser never takes tiles of another session from its cache.
+    pub id: str,
+    priv live: Mutex<Live>,
+}
+
+/// The scene and the number of batches that made it.
+priv struct Live { rev: u64, scene: vein.core.Scene }
+
+/// What a browser starts from.
+@derive(std.Json)
+pub struct Snapshot { pub session: str, pub rev: u64, pub scene: vein.core.Scene }
+
+/// Edits in the order everyone applies them.
+@derive(std.Json)
+pub struct Batch { pub rev: u64, pub client: str, pub edits: Vec<vein.core.Edit> }
+
+/// What a browser sends.
+@derive(std.Json)
+pub struct Change { pub client: str, pub edits: Vec<vein.core.Edit> }
+
+pub fn Session.new(move lib: Library, move id: str) -> Session {
+    let scene = lib.scene()
+    Session { lib, id, live: Mutex.new(Live { rev: 0, scene }) }
+}
+
+pub fn Session.close(move s: Session) {
+    let Session { lib, live, .. } = move s
+    let _ = Mutex.into_inner(move live)
+    Library.close(move lib)
+}
+
+pub fn Session.now(s: Session) -> Snapshot {
+    s.live.with({ mut live => Snapshot { session: s.id.clone(), rev: live.rev, scene: live.scene.clone() } })
+}
+
+priv fn publish(mut live: Live, client: str, move edits: Vec<vein.core.Edit>) needs { http.SseHub } {
+    live.rev += 1
+    let _ = http.SseHub.publish(TOPIC, http.SseFrame.data(std.json.encode(Batch { rev: live.rev, client: client.clone(), edits })))
+}
+
+/// Applies a batch and tells everyone, its sender included.
+pub fn Session.change(s: Session, client: str, edits: [vein.core.Edit]) needs { http.SseHub } {
+    s.live.with({ mut live =>
+        for e in edits { live.scene.apply(e) }
+        publish(mut live, client, edits.to_vec())
+    })
+}
+
+/// Carries out the words of `vein set`.
+pub fn Session.obey(s: Session, phrases: [vein.core.Phrase]) needs { http.SseHub, std.sys.Fs } fails { Bad } {
+    let plain: Vec<vein.core.Phrase> = []
+    let auto = false
+    for p in phrases { if p.name == "contrast" && p.value == "auto" { auto = true } else { plain.push(p.clone()) } }
+    let fault = s.live.with({ mut live =>
+        try {
+            let edits = live.scene.obey(plain)?
+            if edits.len() > 0 { publish(mut live, "", move edits) }
+            ""
+        } catch { vein.core.Unclear { message } => message }
+    })
+    if fault.len() > 0 { fail bad(fault) }
+    if auto { s.fit_contrast(s.now().scene.selected, true)? }
+}
+
+/// Finds contrast limits for a layer: those napari opens it with, or with `slice` those of the
+/// slice on screen. The first kind never replaces limits the layer already has.
+pub fn Session.fit_contrast(s: Session, layer: u64, slice: bool) needs { http.SseHub, std.sys.Fs } fails { Bad } {
+    let scene = s.now().scene
+    let l = scene.layers[scene.find(layer) ?? fail bad("no such layer")]
+    if l.raster is .None { fail bad("${l.name} has no contrast") }
+    if !slice && l.limits is .Some(_) { return }
+    let (lo, hi) = if slice {
+        let cut = scene.cut(l, scene.position()) ?? fail bad("${l.name} has nothing on this slice")
+        let (a, b) = s.lib.plane_range(s.lib.plane(layer, cut.row, cut.col, cut.at)?)? ?? (0.0, 1.0)
+        widen(a, b)
+    } else { s.lib.first_range(layer)? }
+    let edits: Vec<vein.core.Edit> = [.Set { layer, to: .Limits { lo, hi } }]
+    if !slice { edits.insert(0, .Set { layer, to: .Range { lo, hi } }) ?? {} }
+    s.live.with({ mut live =>
+        // Somebody may have chosen limits while the data was read.
+        let taken = if live.scene.find(layer) is .Some(i) { live.scene.layers[i].limits is .Some(_) } else { true }
+        if slice || !taken {
+            for e in edits { live.scene.apply(e) }
+            publish(mut live, "", move edits)
+        }
+    })
+}

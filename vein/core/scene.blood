@@ -1,0 +1,351 @@
+/// The state everyone looking at a session shares: layers, sliders and camera. The server owns it;
+/// a browser keeps a copy. Both change it only through [[Edit]].
+namespace vein.core
+
+@derive(std.Json)
+pub struct Scene {
+    pub title: str,
+    pub axes: Vec<Axis>,
+    /// Every axis number once. The last two are the rows and columns on screen, and in a 3D view
+    /// the one before them is the depth.
+    pub order: Vec<u64>,
+    pub solid: bool,
+    pub camera: Camera,
+    /// The window of whoever acted last, so a picture made elsewhere has the same shape.
+    pub canvas: Canvas,
+    /// World position on every axis under the pointer; empty when it is elsewhere.
+    pub pointer: Vec<f64>,
+    /// The axis the arrow keys step through.
+    pub focus: u64,
+    /// The id of the selected layer, 0 for none.
+    pub selected: u64,
+    /// Bottom first.
+    pub layers: Vec<Layer>,
+    pub next_id: u64,
+}
+
+/// One dimension all layers share, in steps of the finest layer. Like numpy, layers with fewer
+/// dimensions line up from the last one back.
+@derive(std.Json)
+pub struct Axis {
+    pub name: str,
+    pub len: u64,
+    pub at: u64,
+    /// World units per step, and the world position of step 0.
+    pub step: f64,
+    pub origin: f64,
+}
+
+@derive(std.Json)
+pub struct Camera {
+    /// Nobody moved the camera yet: it shows everything, whatever the window size.
+    pub home: bool,
+    /// World position on every axis.
+    pub center: Vec<f64>,
+    /// Screen pixels (CSS) per world unit.
+    pub zoom: f64,
+    /// Turns of the 3D view in degrees, around the columns, rows and depth of the screen.
+    pub angles: Vec<f64>,
+}
+
+/// Canvas size in device pixels, and device pixels per CSS pixel.
+@derive(std.Json, Copy, Eq)
+pub struct Canvas { pub wide: f64, pub high: f64, pub ratio: f64 }
+
+@derive(std.Json, Copy, Eq)
+pub enum Kind { Image }
+
+@derive(std.Json, Copy, Eq)
+pub struct Window { pub lo: f64, pub hi: f64 }
+
+@derive(std.Json)
+pub struct Layer {
+    /// Names this layer for good, wherever it moves in the list.
+    pub id: u64,
+    pub name: str,
+    pub kind: Kind,
+    /// The data in a few words, such as `12 × 512 × 512 uint16`.
+    pub about: str,
+    /// Per axis: its name, world units per data unit, the world position of data position 0, and
+    /// the first and last data positions.
+    pub names: Vec<str>,
+    pub scale: Vec<f64>,
+    pub origin: Vec<f64>,
+    pub first: Vec<f64>,
+    pub last: Vec<f64>,
+    /// How the pixels are stored, for layers made of pixels.
+    pub raster: Option<Raster>,
+    /// Counts changes of the data itself.
+    pub version: u64,
+    pub visible: bool,
+    pub opacity: f64,
+    pub blending: str,
+    pub gamma: f64,
+    /// Contrast limits. Unknown until somebody needs them and the server reads some data.
+    pub limits: Option<Window>,
+    /// The ends of the contrast slider.
+    pub range: Window,
+    pub colormap: str,
+    /// `0xrrggbb`, the color of the colormap `custom`.
+    pub tint: u32,
+    pub linear: bool,
+}
+
+@derive(std.Json)
+pub struct Raster {
+    pub dtype: Dtype,
+    /// Samples per pixel: 1, or 3 and 4 for color.
+    pub comps: u64,
+    /// Shapes of the resolution levels in the file, highest first, without the samples.
+    pub levels: Vec<Vec<u64>>,
+}
+
+pub fn Layer.rank(l: Layer) -> u64 { l.scale.len() }
+
+/// A layer of pixels with napari's default look.
+pub fn Layer.image(name: str, move names: Vec<str>, move raster: Raster) -> Layer {
+    let shape = raster.levels[0].clone()
+    let about = ""
+    for i in 0..shape.len() {
+        if i > 0 { about.push(" × ") }
+        about.push_u64(shape[i])
+    }
+    let (lo, hi) = raster.dtype.range() ?? (0.0, 1.0)
+    let last: Vec<f64> = []
+    for n in shape { last.push(n.to_f64() - 1.0) }
+    Layer {
+        id: 0, name: name.clone(), kind: .Image, about: "$about ${raster.dtype.name()}", names,
+        scale: Vec.filled<f64>(shape.len(), 1.0), origin: Vec.filled<f64>(shape.len(), 0.0),
+        first: Vec.filled<f64>(shape.len(), 0.0), last, version: 0, visible: true, opacity: 1.0, blending: "translucent", gamma: 1.0,
+        limits: if raster.dtype == .U8 { .Some(Window { lo: 0.0, hi: 255.0 }) } else { .None }, range: Window { lo, hi },
+        colormap: "gray", tint: 0xffffff, linear: false, raster: .Some(move raster),
+    }
+}
+
+// ── Building ────────────────────────────────────────────────────────────────────────────────
+
+pub fn Scene.new(title: str) -> Scene {
+    Scene {
+        title: title.clone(), axes: [], order: [], solid: false,
+        camera: Camera { home: true, center: [], zoom: 1.0, angles: [0.0, 0.0, 0.0] },
+        canvas: Canvas { wide: 1024.0, high: 768.0, ratio: 1.0 }, pointer: [], focus: 0, selected: 0, layers: [], next_id: 1,
+    }
+}
+
+/// Puts a layer on top and selects it. Returns its id.
+pub fn Scene.add(mut s: Scene, move l: Layer) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    l.id = id
+    s.layers.push(move l)
+    s.selected = id
+    s.align()
+    id
+}
+
+/// Derives the axes from the layers. An axis that existed keeps its place in the world.
+pub fn Scene.align(mut s: Scene) {
+    let rank: u64 = 2
+    for l in s.layers { rank = std.num.max(rank, l.rank()) }
+    let axes: Vec<Axis> = []
+    for i in 0..rank {
+        let name = ""
+        let step = std.f64.INFINITY
+        let low = std.f64.INFINITY
+        let high = std.f64.NEG_INFINITY
+        for l in s.layers {
+            let own = s.own(l, i, rank) ?? continue
+            if name.len() == 0 { name = l.names[own].clone() }
+            step = std.num.min(step, l.scale[own])
+            low = std.num.min(low, l.origin[own] + l.first[own] * l.scale[own])
+            high = std.num.max(high, l.origin[own] + l.last[own] * l.scale[own])
+        }
+        if !(step.is_finite() && high >= low) {
+            step = 1.0
+            low = 0.0
+            high = 0.0
+        }
+        let len = std.num.min(std.f64.round((high - low) / step), 1.0e9).to_u64() + 1
+        // napari opens a stack at its middle slice.
+        let at = (len - 1) / 2
+        if s.axes.len() + i >= rank {
+            let old = s.axes[s.axes.len() + i - rank]
+            if old.len > 1 { at = nearest((old.origin + old.at.to_f64() * old.step - low) / step, len) }
+        }
+        axes.push(Axis { name, len, at, step, origin: low })
+    }
+    if s.order.len() != rank {
+        s.order = []
+        for i in 0..rank { s.order.push(i) }
+        s.focus = if rank > 2 { rank - 3 } else { 0 }
+        s.camera.center = Vec.filled<f64>(rank, 0.0)
+        s.camera.home = true
+        s.pointer = []
+    }
+    s.axes = move axes
+    s.solid = s.solid && rank > 2
+}
+
+/// The step closest to `x` on an axis `len` long.
+pub fn nearest(x: f64, len: u64) -> u64 {
+    if !(x > 0.0) { return 0 }
+    std.num.min(std.f64.round(x), (len - 1).to_f64()).to_u64()
+}
+
+// ── Looking up ──────────────────────────────────────────────────────────────────────────────
+
+pub fn Scene.find(s: Scene, id: u64) -> Option<u64> {
+    for i in 0..s.layers.len() { if s.layers[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A layer's own number for axis `axis` of `rank` shared ones, if it has that axis.
+pub fn Scene.own(_s: Scene, l: Layer, axis: u64, rank: u64) -> Option<u64> {
+    if axis + l.rank() >= rank { .Some(axis + l.rank() - rank) } else { .None }
+}
+
+/// The axes shown as rows and columns.
+pub fn Scene.across(s: Scene) -> (u64, u64) { (s.order[s.order.len() - 2], s.order[s.order.len() - 1]) }
+
+/// Whether an axis is on the screen instead of on a slider.
+pub fn Scene.displays(s: Scene, axis: u64) -> bool {
+    let n = s.order.len()
+    for i in n - (if s.solid { 3 } else { 2 })..n { if s.order[i] == axis { return true } }
+    false
+}
+
+/// Which part of a layer a 2D view shows: its own axes for rows and columns, and the data
+/// position on every other one.
+pub struct Cut { pub row: u64, pub col: u64, pub at: Vec<u64> }
+
+/// Where the sliders cut a layer of pixels when they stand at `at`. `None` when the layer has
+/// nothing there.
+pub fn Scene.cut(s: Scene, l: Layer, at: [u64]) -> Option<Cut> {
+    let n = s.axes.len()
+    let (r, c) = s.across()
+    let row = s.own(l, r, n) ?? return .None
+    let col = s.own(l, c, n) ?? return .None
+    let out: Vec<u64> = []
+    for i in 0..l.rank() {
+        if i == row || i == col {
+            out.push(0)
+            continue
+        }
+        let axis = n - l.rank() + i
+        let x = std.f64.round((s.axes[axis].origin + at[axis].to_f64() * s.axes[axis].step - l.origin[i]) / l.scale[i])
+        if x < l.first[i] || x > l.last[i] { return .None }
+        out.push(x.to_u64())
+    }
+    .Some(Cut { row, col, at: out })
+}
+
+/// Slider positions on every axis.
+pub fn Scene.position(s: Scene) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in s.axes { out.push(a.at) }
+    move out
+}
+
+// ── Camera ──────────────────────────────────────────────────────────────────────────────────
+
+/// A flat view: the world position in the middle of the window, and CSS pixels per world unit.
+@derive(Copy)
+pub struct Eye { pub y: f64, pub x: f64, pub zoom: f64 }
+
+/// The world positions of the outer edges of everything on one axis.
+pub fn Scene.extent(s: Scene, axis: u64) -> (f64, f64) {
+    let low = std.f64.INFINITY
+    let high = std.f64.NEG_INFINITY
+    for l in s.layers {
+        let i = s.own(l, axis, s.axes.len()) ?? continue
+        // A pixel reaches half its width beyond its center.
+        let rim = if l.raster is .Some(_) { l.scale[i] * 0.5 } else { 0.0 }
+        low = std.num.min(low, l.origin[i] + l.first[i] * l.scale[i] - rim)
+        high = std.num.max(high, l.origin[i] + l.last[i] * l.scale[i] + rim)
+    }
+    if high > low { (low, high) } else if high == low { (low - 0.5, low + 0.5) } else { (0.0, 1.0) }
+}
+
+/// The flat view the camera gives in a window of size `c`.
+pub fn Scene.eye(s: Scene, c: Canvas) -> Eye {
+    if s.axes.len() < 2 { return Eye { y: 0.0, x: 0.0, zoom: 1.0 } }
+    let (row, col) = s.across()
+    if !s.camera.home { return Eye { y: s.camera.center[row], x: s.camera.center[col], zoom: s.camera.zoom } }
+    let (top, bottom) = s.extent(row)
+    let (left, right) = s.extent(col)
+    // napari's 5% margin.
+    let zoom = 0.95 * std.num.min(c.high / (bottom - top), c.wide / (right - left)) / c.ratio
+    Eye { y: (top + bottom) * 0.5, x: (left + right) * 0.5, zoom }
+}
+
+/// The camera that gives a flat view, keeping the axes on sliders where they are.
+pub fn Scene.camera_at(s: Scene, eye: Eye) -> Camera {
+    let camera = s.camera.clone()
+    let (row, col) = s.across()
+    if camera.home {
+        for i in 0..camera.center.len() {
+            let (low, high) = s.extent(i)
+            camera.center[i] = (low + high) * 0.5
+        }
+    }
+    camera.home = false
+    camera.zoom = eye.zoom
+    camera.center[row] = eye.y
+    camera.center[col] = eye.x
+    move camera
+}
+
+/// World rows and columns under a position in CSS pixels.
+pub fn Eye.world(e: Eye, c: Canvas, x: f64, y: f64) -> (f64, f64) {
+    (e.y + (y - c.high / c.ratio * 0.5) / e.zoom, e.x + (x - c.wide / c.ratio * 0.5) / e.zoom)
+}
+
+/// Keeps the zoom between a speck in the middle and one data pixel across half the window.
+pub fn Scene.bound_zoom(s: Scene, c: Canvas, zoom: f64) -> f64 {
+    let finest = std.f64.INFINITY
+    let widest: f64 = 0.0
+    for i in s.order.len() - 2..s.order.len() {
+        let (low, high) = s.extent(s.order[i])
+        finest = std.num.min(finest, s.axes[s.order[i]].step)
+        widest = std.num.max(widest, high - low)
+    }
+    let side = std.num.min(c.wide, c.high) / c.ratio
+    std.num.clamp(zoom, side * 0.02 / widest, side * 0.5 / finest)
+}
+
+// ── Resolution levels ───────────────────────────────────────────────────────────────────────
+
+/// One resolution of a plane.
+@derive(std.Json, Copy)
+pub struct Level {
+    pub h: u64,
+    pub w: u64,
+    /// Full resolution pixels per pixel of this level.
+    pub fy: f64,
+    pub fx: f64,
+    /// Computed from the level before it instead of read from the file.
+    pub derived: bool,
+}
+
+/// The levels of the plane spanned by axes `row` and `col`: those in the file, then halves until
+/// one fits a single tile. The server and the viewer both number levels this way.
+pub fn Raster.pyramid(r: Raster, row: u64, col: u64) -> Vec<Level> {
+    let out: Vec<Level> = []
+    let (h, w) = (r.levels[0][row], r.levels[0][col])
+    for l in r.levels {
+        out.push(Level { h: l[row], w: l[col], fy: factor(h, l[row]), fx: factor(w, l[col]), derived: false })
+    }
+    loop {
+        let k = out[out.len() - 1]
+        if k.h <= TILE && k.w <= TILE { return move out }
+        out.push(Level { h: (k.h + 1) / 2, w: (k.w + 1) / 2, fy: k.fy * 2.0, fx: k.fx * 2.0, derived: true })
+    }
+}
+
+/// How much a level of `small` pixels shrinks one of `full`. Writers round sizes up or down, so a
+/// ratio within one pixel of a whole number is that number.
+priv fn factor(full: u64, small: u64) -> f64 {
+    let whole = (full + small / 2) / small
+    let off = std.f64.abs((whole * small).to_f64() - full.to_f64())
+    if whole > 0 && off < whole.to_f64() { whole.to_f64() } else { full.to_f64() / small.to_f64() }
+}

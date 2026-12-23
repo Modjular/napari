@@ -1,0 +1,47 @@
+// The viewer model, written in Blood: `core/viewer.blood` behind a few WebAssembly functions.
+
+const ready = WebAssembly.instantiateStreaming(fetch('vein.wasm'), {})
+let blood
+let viewer = 0
+
+/** Lends JSON to a call as pointer and length. */
+function lend(value, call) {
+  const text = new TextEncoder().encode(JSON.stringify(value))
+  const at = blood.blood_alloc(text.length, 16) >>> 0
+  new Uint8Array(blood.memory.buffer, at, text.length).set(text)
+  const result = call(at, text.length)
+  blood.blood_free(at, text.length)
+  return result
+}
+
+/** Copies out the `size` bytes the last call left behind. */
+function take(size) {
+  const at = blood.blood_alloc(size, 16) >>> 0
+  blood.vein_read(viewer, at, size)
+  const bytes = new Uint8Array(blood.memory.buffer, at, size).slice()
+  blood.blood_free(at, size)
+  return bytes
+}
+
+const takeJson = (size) => (size ? JSON.parse(new TextDecoder().decode(take(size))) : null)
+
+export async function open(scene) {
+  blood = (await ready).instance.exports
+  blood.__wasm_call_ctors?.()
+  viewer = lend(scene, (at, size) => blood.vein_open(at, size))
+  if (!viewer) throw new Error('the viewer could not read the scene')
+}
+
+export const isOpen = () => viewer !== 0
+
+/** Tells the viewer an `Act`, such as `{ Pan: { dx: 1, dy: 0 } }` or `'Reset'`. */
+export function act(what) {
+  if (!lend(what, (at, size) => blood.vein_act(viewer, at, size))) throw new Error(`the viewer does not know ${JSON.stringify(what)}`)
+}
+
+export const frame = (now) => takeJson(blood.vein_frame(viewer, now))
+export const panel = () => takeJson(blood.vein_panel(viewer))
+export const sheet = (stage) => takeJson(blood.vein_sheet(viewer, stage))
+export const colormaps = () => takeJson(blood.vein_colormaps(viewer))
+export const table = (stage) => new Uint16Array(take(blood.vein_table(viewer, stage)).buffer)
+export const colors = (layer) => take(blood.vein_colors(viewer, layer))

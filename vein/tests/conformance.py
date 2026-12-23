@@ -8,6 +8,7 @@ binary and checks every full resolution tile, plus the computed overview levels.
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -28,6 +29,8 @@ from PIL import Image
 TILE = 512
 WAIT = 30  # seconds for one request
 rng = np.random.default_rng(7)
+# Keeps the notes of these servers away from the viewers of whoever runs the tests.
+ENV = {**os.environ, 'XDG_RUNTIME_DIR': tempfile.mkdtemp(prefix='vein-notes-')}
 
 
 def smooth(shape, dtype):
@@ -247,7 +250,7 @@ def halved(plane, rgb):
 
 class Server:
     def __init__(self, binary, path):
-        self.process = subprocess.Popen([binary, 'show', str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.process = subprocess.Popen([binary, 'show', str(path)], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.base = None
         for line in self.process.stdout:
             if found := re.search(r'(http://\S+)/\?token=(\w+)', line):
@@ -270,9 +273,10 @@ class Server:
         h, w = (meta['levels'][level][k] for k in 'hw')
         rgb = meta['comps'] > 1
         out = np.zeros((h, w, meta['comps']), meta['dtype'])
+        rank = len(index) + 2
         for ty, tx in product(range(-(-h // TILE)), range(-(-w // TILE))):
             part = out[ty * TILE : (ty + 1) * TILE, tx * TILE : (tx + 1) * TILE]
-            raw = self.get(f'/api/tile/{layer}/{level}/{ty}/{tx}?i={",".join(map(str, index))}')
+            raw = self.get(f'/api/tile/{layer + 1}/{level}/{ty}/{tx}?c={rank - 2},{rank - 1}&i={",".join(map(str, (*index, 0, 0)))}')
             part[:] = np.frombuffer(raw, out.dtype).reshape(part.shape)
         return out if rgb else out[..., 0]
 
@@ -281,11 +285,41 @@ class Server:
         self.process.wait()
 
 
+DTYPES = {'U8': 'uint8', 'I8': 'int8', 'U16': 'uint16', 'I16': 'int16', 'U32': 'uint32', 'I32': 'int32', 'F32': 'float32'}
+
+
+def read_scene(server):
+    """The layers of the scene with the levels the viewer derives: halves until one tile is enough."""
+    layers = []
+    for layer in json.loads(server.get('/api/scene'))['scene']['layers']:
+        raster = layer['raster']
+        levels = [{'h': shape[-2], 'w': shape[-1], 'derived': False} for shape in raster['levels']]
+        while max(levels[-1]['h'], levels[-1]['w']) > TILE:
+            levels.append({'h': (levels[-1]['h'] + 1) // 2, 'w': (levels[-1]['w'] + 1) // 2, 'derived': True})
+        layers.append({'dtype': DTYPES[raster['dtype']], 'comps': raster['comps'], 'lead': raster['levels'][0][:-2], 'levels': levels})
+    return {'layers': layers}
+
+
+def check_sides(server, full, rgb):
+    """Every way to cut a stack, not only along its last two axes."""
+    stack = full if rgb else full[..., None]
+    rank = stack.ndim - 1
+    for row, col in product(range(rank), range(rank)):
+        if row == col or (row, col) == (rank - 2, rank - 1):
+            continue
+        at = [n // 2 for n in stack.shape[:-1]]
+        cut = tuple(slice(None) if i in (row, col) else k for i, k in enumerate(at))
+        want = stack[cut] if row < col else np.swapaxes(stack[cut], 0, 1)
+        raw = server.get(f'/api/tile/1/0/0/0?c={row},{col}&i={",".join(map(str, at))}')
+        want = want[:TILE, :TILE]
+        assert np.array_equal(np.frombuffer(raw, want.dtype).reshape(want.shape), want), f'side view {row},{col}'
+
+
 def check(binary, name, path, expect):
     levels = expect if isinstance(expect, list) else [expect]
     server = Server(binary, path)
     try:
-        server.meta = json.loads(server.get('/api/meta'))
+        server.meta = read_scene(server)
         layers = server.meta['layers']
         rgb = layers[0]['comps'] > 1
         slack = 3 if 'jpeg' in name else 0
@@ -314,6 +348,8 @@ def check(binary, name, path, expect):
                     else:
                         assert np.array_equal(got, want), f'level {number_of_level} at {index}: {(got != want).mean():.1%} of samples differ'
                     previous = got
+        if not slack:
+            check_sides(server, data[0][0] if split else data[0], rgb)
     finally:
         server.close()
 

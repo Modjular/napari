@@ -31,14 +31,17 @@
     <label for="gamma">gamma</label>
     <span class="field"><input id="gamma" type="range" min="0.2" max="2" step="0.01"><output id="gamma-out"></output></span>
     <label for="colormap" class="mono">colormap</label>
-    <span class="field mono"><select id="colormap"></select><canvas id="swatch" width="256" height="1"></canvas></span>
+    <span class="field mono"><select id="colormap"></select><input id="tint" type="color" aria-label="custom color" hidden><canvas id="swatch" width="256" height="1"></canvas></span>
     <label for="blending">blending</label>
     <span class="field"><select id="blending"><option>translucent</option><option>additive</option><option>minimum</option><option>opaque</option></select></span>
     <label for="interpolation">interpolation</label>
     <span class="field"><select id="interpolation"><option>nearest</option><option>linear</option></select></span>
   </section>
   <ul id="layers" aria-label="Layer list"></ul>
-  <footer><button id="home" title="Fit everything in the window (Home)">reset view</button></footer>
+  <footer>
+    <button id="home" title="Fit everything in the window (Home)">reset view</button>
+    <button id="roll" title="Look along the next axis" hidden>roll axes</button>
+  </footer>
 </aside>
 <main>
   <canvas id="view" tabindex="0" aria-label="Image"></canvas>

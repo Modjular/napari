@@ -1,54 +1,41 @@
 namespace vein
 
-/// Describes every layer for the viewer, with the colors napari would give them.
-pub fn Library.describe(lib: Library, session: str) -> vein.core.Meta {
-    let layers: Vec<vein.core.LayerMeta> = []
-    for l in lib.layers { layers.push(describe_layer(lib.sources[l.source], l.channel)) }
+/// The scene a set of images opens with, in the colors napari would give them.
+pub fn Library.scene(lib: Library) -> vein.core.Scene {
     let title = if lib.sources.len() == 1 { lib.sources[0].name.clone() } else { "${lib.sources.len()} images" }
-    vein.core.Meta { title, session: session.clone(), layers }
+    let scene = vein.core.Scene.new(title)
+    for l in lib.layers { let _ = scene.add(describe(lib.sources[l.source], l.channel)) }
+    move scene
 }
 
-priv fn describe_layer(s: Source, channel: Option<u64>) -> vein.core.LayerMeta {
-    let y = s.axes.len()
-    let axes: Vec<str> = []
-    let lead: Vec<u64> = []
-    let count: u64 = 1
-    for i in 0..y {
-        if s.channel_axis is .Some(c) && c == i {
-            count = s.levels[0].shape[i]
-            continue
-        }
-        axes.push(s.axes[i].clone())
-        lead.push(s.levels[0].shape[i])
+priv fn describe(s: Source, channel: Option<u64>) -> vein.core.Layer {
+    let drop: Option<u64> = if channel is .Some(_) { s.channel_axis } else { .None }
+    let names: Vec<str> = []
+    let scale: Vec<f64> = []
+    let origin: Vec<f64> = []
+    for i in 0..s.axes.len() {
+        if drop is .Some(d) && d == i { continue }
+        names.push(s.axes[i].clone())
+        scale.push(if s.scale[i] > 0.0 && s.scale[i].is_finite() { s.scale[i] } else { 1.0 })
+        origin.push(if s.translate[i].is_finite() { s.translate[i] } else { 0.0 })
     }
-    let levels: Vec<vein.core.LevelMeta> = []
-    for l in s.levels {
-        levels.push(vein.core.LevelMeta { h: l.shape[y], w: l.shape[y + 1], fy: l.fy, fx: l.fx, derived: l.backing is .Half })
+    let l = vein.core.Layer.image(s.name, names, s.raster(drop))
+    l.scale = scale
+    l.origin = origin
+    let c = channel ?? return move l
+    let count = s.levels[0].shape[drop ?? 0]
+    l.colormap = channel_colormap(c, count)
+    l.blending = "additive"
+    let label = "channel $c"
+    if c < s.channels.len() {
+        let info = s.channels[c]
+        if info.label.len() > 0 { label = info.label.clone() }
+        l.visible = info.active
+        if info.color is .Some(rgb) { l.apply(.Tint { rgb }) }
+        if info.window is .Some((lo, hi)) { l.apply(.Limits { lo, hi }) }
     }
-    let name = s.name.clone()
-    let colormap: str = "gray"
-    let tint: Option<u32> = .None
-    let window: Option<vein.core.Window> = .None
-    let visible = true
-    if channel is .Some(c) {
-        colormap = channel_colormap(c, count)
-        let label = ""
-        if c < s.channels.len() {
-            label = s.channels[c].label.clone()
-            visible = s.channels[c].active
-            tint = s.channels[c].color
-            if s.channels[c].window is .Some((lo, hi)) { window = .Some(vein.core.Window { lo, hi }) }
-        }
-        if label.len() == 0 { label = "channel $c" }
-        name = "$label · ${s.name}"
-    }
-    // Bytes always open at their full range, so nothing has to be read first.
-    if window is .None && s.sample == .U8 { window = .Some(vein.core.Window { lo: 0.0, hi: 255.0 }) }
-    vein.core.LayerMeta {
-        name, dtype: s.sample.wire().name(), comps: s.comps, axes, lead, levels,
-        scale_y: s.scale.0, scale_x: s.scale.1, origin_y: s.translate.0, origin_x: s.translate.1,
-        window, colormap, tint, blending: if channel is .Some(_) { "additive" } else { "translucent" }, visible,
-    }
+    l.name = "$label · ${s.name}"
+    move l
 }
 
 /// napari's choice of colormap for channel `i` of `count`.

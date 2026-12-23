@@ -1,0 +1,87 @@
+/// Lower resolutions of planes that have none, and the range of their values.
+namespace vein
+
+/// Writes the 2 by 2 block means of `src` into `dst` from pixel `to` on, in rows of `width`.
+pub fn halve(src: [u8], h: u64, w: u64, comps: u64, kind: vein.core.Dtype, mut dst: Vec<u8>, to: u64, width: u64) {
+    if kind == .U16 && comps == 1 && h % 2 == 0 && w % 2 == 0 {
+        halve16(src, h, w, mut dst, to, width)
+        return
+    }
+    let row = w * comps
+    for y in 0..(h + 1) / 2 {
+        let below = if y * 2 + 1 < h { row } else { 0 }
+        for x in 0..(w + 1) / 2 {
+            let right = if x * 2 + 1 < w { comps } else { 0 }
+            for c in 0..comps {
+                // At an odd edge the last row or column counts twice.
+                let a = y * 2 * row + x * 2 * comps + c
+                let at = (to + y * width + x) * comps + c
+                if kind == .F32 {
+                    dst.put_u32_le(at * 4, mean4(src, [a, a + right, a + below, a + below + right]).to_bits())
+                } else {
+                    let sum = int_at(src, a, kind) + int_at(src, a + right, kind)
+                        + int_at(src, a + below, kind) + int_at(src, a + below + right, kind)
+                    let mean = (sum + 2) >> 2
+                    match kind {
+                        .U8 | .I8 => dst[at] = (mean & 255).to_u8(),
+                        .U16 | .I16 => dst.put_u16_le(at * 2, (mean & 0xffff).to_u16()),
+                        _ => dst.put_u32_le(at * 4, (mean & 0xffff_ffff).to_u32()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The common case, without a decision per pixel.
+@overflow(wrap)
+priv fn halve16(src: [u8], h: u64, w: u64, mut dst: Vec<u8>, to: u64, width: u64) {
+    for y in 0..h / 2 {
+        let top: [u8] = src[y * 4 * w..y * 4 * w + w * 2]
+        let low: [u8] = src[y * 4 * w + w * 2..y * 4 * w + w * 4]
+        let at = (to + y * width) * 2
+        for x in 0..w / 2 {
+            let a = std.bytes.load_u32_le(top, x * 4)
+            let b = std.bytes.load_u32_le(low, x * 4)
+            let sum = (a & 0xffff) + (a >> 16) + (b & 0xffff) + (b >> 16) + 2
+            dst.put_u16_le(at + x * 2, ((sum >> 2) & 0xffff).to_u16())
+        }
+    }
+}
+
+/// The mean of the finite values, or NaN when there are none.
+priv fn mean4(src: [u8], at: [u64; 4]) -> f32 {
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for i in at {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4))
+        if v.is_finite() {
+            sum += v * 0.25
+            n += 0.25
+        }
+    }
+    if n > 0.0 { sum / n } else { std.f32.from_bits(std.bytes.load_u32_le(src, at[0] * 4)) }
+}
+
+@inline
+pub fn int_at(b: [u8], i: u64, kind: vein.core.Dtype) -> i64 {
+    match kind {
+        .U8 => b[i].to_i64(),
+        .I8 => { let v = b[i].to_i64(); if v > 127 { v - 256 } else { v } },
+        .U16 => std.bytes.load_u16_le(b, i * 2).to_i64(),
+        .I16 => std.bytes.load_i16_le(b, i * 2).to_i64(),
+        .I32 => std.bytes.load_i32_le(b, i * 4).to_i64(),
+        .U32 | .F32 => std.bytes.load_u32_le(b, i * 4).to_i64(),
+    }
+}
+
+/// One value of wire type `kind`, the `i`th in `b`.
+@inline
+pub fn value_at(b: [u8], i: u64, kind: vein.core.Dtype) -> f64 {
+    if kind == .F32 { std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)).to_f64() } else { int_at(b, i, kind).to_f64() }
+}
+
+/// A usable interval: constant data gets napari's 0 to 1 around it.
+pub fn widen(lo: f64, hi: f64) -> (f64, f64) {
+    if lo > hi { (0.0, 1.0) } else if lo == hi { (std.num.min(lo, 0.0), std.num.max(hi, 1.0)) } else { (lo, hi) }
+}

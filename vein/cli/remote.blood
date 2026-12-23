@@ -1,0 +1,103 @@
+/// The commands that act on a viewer somebody already opened. `vein show` leaves a note about
+/// itself where only its user can read it, and these find it there.
+namespace vein
+
+/// How to reach a running `vein show`.
+@derive(std.Json)
+pub struct Note { pub host: str, pub port: u16, pub token: str, pub title: str, pub started: i64 }
+
+/// The folder for notes, made if needed.
+priv fn notes_folder() -> str needs { std.sys.Fs, std.sys.Env } fails { Bad } {
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if base.len() == 0 || !(std.sys.Fs.exists(base) catch { _ => false }) {
+        let home = std.sys.Env.var("HOME") ?? fail bad("neither XDG_RUNTIME_DIR nor HOME is set")
+        base = "$home/.cache"
+        if !(std.sys.Fs.exists(base) catch { _ => false }) { std.sys.Fs.create_dir_mode(base, 0o700) catch { e => fail Bad.of_io(e, base) } }
+    }
+    let folder = "$base/vein"
+    if !(std.sys.Fs.exists(folder) catch { _ => false }) { std.sys.Fs.create_dir_mode(folder, 0o700) catch { e => fail Bad.of_io(e, folder) } }
+    move folder
+}
+
+pub fn Note.leave(n: Note) needs { std.sys.Fs, std.sys.Env } fails { Bad } {
+    let path = "${notes_folder()?}/${n.port}.json"
+    std.sys.Fs.write_atomic(path, std.json.encode(n)) catch { e => fail Bad.of_io(e, path) }
+}
+
+/// The notes in the folder, newest first.
+priv fn notes() -> Vec<Note> needs { std.sys.Fs, std.sys.Env } fails { Bad } {
+    let folder = notes_folder()?
+    let out: Vec<Note> = []
+    for entry in std.sys.Fs.list(folder) catch { e => fail Bad.of_io(e, folder) } {
+        if !entry.name.ends_with(".json") { continue }
+        let text = std.sys.Fs.read_text("$folder/${entry.name}") catch { _ => continue }
+        let n: Note = std.json.decode(text) catch { _ => continue }
+        out.push(move n)
+    }
+    out.sort_by { a, b => b.started.cmp(a.started) }
+    move out
+}
+
+/// Sends a request to the viewer on port `session`, or to the newest one still running.
+priv fn ask(session: Option<u16>, path: str, body: Option<str>) -> (Note, Vec<u8>) needs { std.sys.Host } fails { Bad } {
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.LiteralLookup, http.ClientFetch(config) } {
+        for n in notes()? {
+            if session is .Some(port) && port != n.port { continue }
+            let url = "http://${n.host}:${n.port}$path"
+            let answer = try {
+                let r = if body is .Some(text) { http.ClientRequest.post(url).with_json_body(text) } else { http.ClientRequest.get(url) }
+                http.Client.execute(r.with_bearer(n.token)?.with_max_response_bytes(64 << 20))?
+            } catch { _ => continue }
+            // Another program, or another vein, has the port now.
+            if answer.status == 401 || answer.status == 404 { continue }
+            if answer.status == 422 { fail bad(answer.text() catch { _ => "the viewer refused" }) }
+            if !answer.is_ok() { fail bad("the viewer answered ${answer.status}") }
+            return (n.clone(), answer.bytes().to_vec())
+        }
+    }
+    fail bad(if session is .Some(port) { "no viewer runs on port $port" } else { "no viewer is running; start one with: vein show IMAGE" })
+}
+
+/// Writes a picture of what the viewer shows to `out` and describes it.
+priv fn look(session: Option<u16>, out: Option<str>) needs { std.sys.Host } fails { Bad } {
+    let (n, answer) = ask(session, "/api/look", .None)?
+    let end: u64 = 0
+    while end < answer.len() && answer[end] != 0 { end += 1 }
+    if end == answer.len() { fail bad("the viewer sent no picture") }
+    let path = out ?? "${notes_folder()?}/${n.port}.png"
+    std.sys.Fs.write_atomic(path, answer[end + 1..answer.len()]) catch { e => fail Bad.of_io(e, path) }
+    let words = std.bytes.to_str(answer[0..end]) catch { _ => "" }
+    std.sys.Stdio.write_out("${words}picture: $path\n") catch { e => fail Bad.of_io(e, "standard output") }
+}
+
+/// `--z 5 --colormap=magma`: names and values, which the viewer understands or refuses.
+priv fn set(words: [str]) needs { std.sys.Host } fails { Bad } {
+    let phrases: Vec<vein.core.Phrase> = []
+    let session: Option<u16> = .None
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i]
+        if !word.starts_with("--") || word.len() < 3 { fail bad("expected --NAME VALUE, got '$word'") }
+        let name = ""
+        let value = ""
+        let joined = false
+        for part in (std.text.strip_prefix(word, "--") ?? "").split("=") {
+            if name.len() == 0 { name = part.clone() } else {
+                value.push(if joined { "=$part" } else { part.clone() })
+                joined = true
+            }
+        }
+        if !joined {
+            i += 1
+            if i >= words.len() { fail bad("$word needs a value") }
+            value = words[i].clone()
+        }
+        i += 1
+        if name == "session" {
+            session = .Some(std.num.parse_u16(value) ?? fail bad("--session takes a port"))
+        } else { phrases.push(vein.core.Phrase { name, value }) }
+    }
+    if phrases.len() == 0 { fail bad("say what to change, as in: vein set --z 5 --colormap magma") }
+    let _ = ask(session, "/api/set", .Some(std.json.encode(phrases)))?
+}

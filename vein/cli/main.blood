@@ -20,6 +20,18 @@ priv enum Cmd {
         @cli.Command(last_wins: true, default: "1024", value_name: "MB", help: "memory for decoded chunks")
         cache: u64,
     },
+    @cli.Command(help: "Save a picture of what the open viewer shows, and describe it")
+    Look {
+        @cli.Command(short: "o", last_wins: true, value_name: "PNG", help: "where to write the picture (default: a private folder)")
+        out: Option<str>,
+        @cli.Command(last_wins: true, value_name: "PORT", help: "which viewer, if several are open (default: the newest)")
+        session: Option<u16>,
+    },
+    @cli.Command(help: "Change what the open viewer shows, as in: vein set --z 5 --colormap magma")
+    Set {
+        @cli.Command(positional: true, value_name: "--NAME VALUE", help: "a slider or one of: layer, view, zoom, center, contrast, colormap, opacity, gamma, blending, interpolation, visible, name; --session PORT picks the viewer")
+        words: Vec<str>,
+    },
     @cli.Command(help: "Print what is in an image and exit")
     Info {
         @cli.Command(positional: true, help: "Images to describe", value_name: "PATH")
@@ -29,10 +41,18 @@ priv enum Cmd {
 
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.tasks.PoolTasks } {
-        let args: Cmd = try { cli.try_parse_env_as<Cmd>("vein", "")? } catch { u => return cli.report(u) }
+        // The names `vein set` takes depend on the open images, so its words skip the parser.
+        let given = std.os.args()
+        let args: Cmd = if given.len() > 1 && given[0] == "set" && given[1] != "--help" && given[1] != "-h" {
+            .Set { words: given[1..given.len()].to_vec() }
+        } else {
+            try { cli.try_parse_env_as<Cmd>("vein", "")? } catch { u => return cli.report(u) }
+        }
         try {
             match args {
                 .Show { paths, port, host, channel_axis, cache } => show(paths, port, host, channel_axis, cache)?,
+                .Look { out, session } => look(session, out)?,
+                .Set { words } => set(words)?,
                 .Info { paths } => info(paths)?,
             }
             0
@@ -52,7 +72,7 @@ priv fn info(paths: [str]) needs { std.sys.Host } fails { Bad } {
         let text = summary(s)
         for i in 0..s.levels.len() {
             let l = s.levels[i]
-            let kind = match l.backing { .Zarr { .. } => "zarr", .Tiff { .. } => "tiff", .Raw { .. } => "memory", .Half => "computed" }
+            let kind = match l.backing { .Zarr { .. } => "zarr", .Tiff { .. } => "tiff", .Raw { .. } => "memory" }
             text.push("  level $i: ${dims(l.shape)} $kind")
             if l.chunk.len() > 0 { text.push(", chunks ${dims(l.chunk)}") }
             text.push("\n")
@@ -74,9 +94,9 @@ priv fn dims(shape: [u64]) -> str {
 /// `name: 3 × 512 × 512 uint16 (c, y, x)`.
 priv fn summary(s: Source) -> str {
     let axes = ""
-    for a in s.axes { axes.push("$a, ") }
-    let color = if s.comps > 1 { ", rgb" } else { "" }
-    "${s.name}: ${dims(s.levels[0].shape)} ${s.sample.name()} (${axes}y, x$color)\n"
+    for i in 0..s.axes.len() { axes.push(if i > 0 { ", ${s.axes[i]}" } else { s.axes[i].clone() }) }
+    if s.comps > 1 { axes.push(", rgb") }
+    "${s.name}: ${dims(s.levels[0].shape)} ${s.sample.name()} ($axes)\n"
 }
 
 priv fn show(paths: [str], port: Option<u16>, host: str, split: Option<i64>, cache_mb: u64)
@@ -85,23 +105,42 @@ priv fn show(paths: [str], port: Option<u16>, host: str, split: Option<i64>, cac
     if paths.len() == 0 { fail bad("name at least one image, as in: vein show myimage.tif") }
     let addr = parse_ipv4(host) ?? fail bad("--host $host is not an IPv4 address")
     if cache_mb == 0 || cache_mb > 1 << 20 { fail bad("--cache must be 1 to 1048576 MB") }
-    let lib = Library.open(paths, split, cache_mb << 20)?
-    defer Library.close(move lib)
-    for s in lib.sources {
+    let session = Session.new(Library.open(paths, split, cache_mb << 20)?, random_hex(6)?)
+    defer Session.close(move session)
+    for s in session.lib.sources {
         std.sys.Stdio.eprintln("vein: ${summary(s).trim()}")
         for note in s.notes { std.sys.Stdio.eprintln("vein: note: $note") }
     }
-    let site = vein.server.Site { meta: std.json.encode(lib.describe(random_hex(6)?)), token: random_hex(16)? }
+    try {
+        // A browser that falls further behind starts over from the whole scene.
+        provide { http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 4096 }) } { serve(session, host, addr, port)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail bad("could not start the event stream: ${kind.message()}"),
+        Bad { message } => fail bad(message),
+    }
+}
+
+priv fn serve(session: Session, host: str, addr: u32, port: Option<u16>)
+    needs { http.SseHub, std.sys.Host, std.tasks.Tasks } fails { Bad }
+{
     // The reactor needs one thread and joining the workers another.
     let threads = std.tasks.Tasks.carrier_limit()
     let free = if threads > 3 { threads - 2 } else { 1 }
     let pool = vein.server.open_pool(std.num.min(std.num.min(free, http.WorkerPool.max_workers()), 8))?
     defer pool.release()
+    let token = random_hex(16)?
     let (srv, handle) = bind(addr, port)?
     defer handle.release()
-    let told = try announce(host, addr, srv.port(), site.token)
+    // Commands on this machine reach a server that listens everywhere through the loopback.
+    let note = Note {
+        host: if addr == 0 || host == "localhost" { "127.0.0.1" } else { host.clone() }, port: srv.port(), token: token.clone(),
+        title: session.now().scene.title, started: std.sys.Clock.wall().ns,
+    }
+    let left = try { note.leave()? }
+    if left is .Err(e) { std.sys.Stdio.eprintln("vein: look and set will not find this viewer: ${e.message}") }
+    let told = try { announce(host, addr, srv.port(), token)? }
     if told is .Err(e) { std.sys.Stdio.eprintln("vein: ${e.message}") }
-    vein.server.run(move srv, pool, lib, site)?
+    vein.server.run(move srv, pool, session, token)?
 }
 
 priv fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { Bad } {
@@ -158,6 +197,6 @@ priv fn announce(host: str, addr: u32, port: u16, token: str) needs { std.sys.Ho
         text.push("  ssh -N -L $port:127.0.0.1:$port $door$user$server\n\n")
     }
     if !loopback { text.push("Anyone on the network who has this address and token can see the images.\n") }
-    text.push("Press Ctrl-C to stop.\n")
+    text.push("Press Ctrl-C to stop. vein look and vein set work on this viewer meanwhile.\n")
     std.sys.Stdio.write_out(text) catch { e => fail Bad.of_io(e, "standard output") }
 }

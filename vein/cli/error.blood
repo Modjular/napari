@@ -11,3 +11,5 @@ pub fn Bad.of_io(e: std.sys.IoError, path: str) -> Bad {
     let at: view str = if e.path.len() > 0 { e.path } else { path }
     Bad { message: "$at: ${e.kind.message()}" }
 }
+
+priv fn bad(message: str) -> Bad { Bad { message: message.clone() } }

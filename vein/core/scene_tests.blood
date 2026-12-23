@@ -1,0 +1,152 @@
+namespace vein.core
+
+test "level factors ignore rounding of odd sizes" {
+    assert factor(1001, 501) == 2.0
+    assert factor(1001, 500) == 2.0
+    assert factor(1000, 1000) == 1.0
+    assert factor(1000, 400) == 2.5
+}
+
+test "every colormap has 256 opaque colors" {
+    for name in colormap_names() {
+        let c = colormap(name)
+        assert c.len() == 1024
+        assert c[3] == 255 && c[1023] == 255
+    }
+    let gray = colormap("gray")
+    for i in 0u64..256 { assert gray[i * 4].to_u64() == i }
+    let v = colormap("viridis")
+    assert v[0] == 68 && v[1] == 1 && v[2] == 84
+}
+
+priv fn shared() -> Scene {
+    let s = Scene.new("t")
+    let _ = s.add(Layer.image("cells", ["z", "y", "x"], Raster { dtype: .U16, comps: 1, levels: [[9, 100, 200]] }))
+    let _ = s.add(Layer.image("nuclei", ["z", "y", "x"], Raster { dtype: .U16, comps: 1, levels: [[9, 100, 200]] }))
+    move s
+}
+
+test "edits that do not fit are ignored" {
+    let s = shared()
+    let before = std.json.encode(s)
+    let wrong: Vec<Edit> = [
+        .Set { layer: 9, to: .Opacity { x: 0.5 } }, .Axis { axis: 7, at: 1 }, .Order { order: [0, 0, 1] }, .Order { order: [0, 1] },
+        .Camera { camera: Camera { home: false, center: [1.0], zoom: 1.0, angles: [0.0, 0.0, 0.0] } }, .Pointer { at: [1.0] },
+        .Set { layer: 1, to: .Colormap { name: "nope" } }, .Set { layer: 1, to: .Blending { name: "nope" } }, .Move { layer: 5, to: 0 },
+        .Remove { layer: 5 }, .Select { layer: 5 }, .Canvas { canvas: Canvas { wide: 1.0e9, high: 1.0, ratio: 1.0 } },
+    ]
+    for e in wrong { s.apply(e) }
+    assert std.json.encode(s) == before
+}
+
+test "layers move and go, and the selection stays on something" {
+    let s = shared()
+    s.apply(.Move { layer: 1, to: 1 })
+    assert s.layers[1].id == 1
+    s.apply(.Select { layer: 1 })
+    s.apply(.Remove { layer: 1 })
+    assert s.layers.len() == 1 && s.selected == 2
+    s.apply(.Remove { layer: 2 })
+    assert s.layers.len() == 0 && s.selected == 0
+}
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % sides
+}
+
+priv fn random_edit(mut d: Dice) -> Edit {
+    let layer = 1 + d.roll(2)
+    match d.roll(7) {
+        0 => .Axis { axis: 0, at: d.roll(9) },
+        1 => .Set { layer, to: .Opacity { x: d.roll(100).to_f64() / 100.0 } },
+        2 => .Set { layer, to: .Limits { lo: d.roll(50).to_f64(), hi: 60.0 + d.roll(9000).to_f64() } },
+        3 => .Move { layer, to: d.roll(2) },
+        4 => .Select { layer },
+        5 => .Set { layer, to: .Tint { rgb: d.roll(1000).to_u32() } },
+        _ => .Focus { axis: d.roll(3) },
+    }
+}
+
+test "copies that edit at the same time end up the same" {
+    for seed in 1u64..60 {
+        let dice = Dice { state: seed }
+        let truth = shared()
+        let copies = [Replica.new(shared()), Replica.new(shared()), Replica.new(shared())]
+        // Batches on their way to the server, and accepted ones each copy has yet to see.
+        let posted: Vec<(u64, Vec<Edit>)> = []
+        let accepted: Vec<(u64, Vec<Edit>)> = []
+        let seen: [u64; 3] = [0, 0, 0]
+        for step in 0u64..400 {
+            let who = dice.roll(3)
+            match dice.roll(4) {
+                0 => if step < 300 { copies[who].make(random_edit(mut dice)) },
+                1 => {
+                    let batch = copies[who].outgoing()
+                    if batch.len() > 0 { posted.push((who, batch)) }
+                },
+                2 => if posted.len() > 0 {
+                    let (from, batch) = posted.remove(0) ?? continue
+                    for e in batch { truth.apply(e) }
+                    accepted.push((from, batch))
+                },
+                _ => if seen[who] < accepted.len() {
+                    let (from, batch) = accepted[seen[who]].clone()
+                    copies[who].receive(batch, from == who)
+                    seen[who] = seen[who] + 1
+                },
+            }
+        }
+        // Everyone stops and the rest arrives.
+        for _ in 0u64..4 {
+            for who in 0u64..3 {
+                let batch = copies[who].outgoing()
+                if batch.len() > 0 { posted.push((who, batch)) }
+            }
+            for (from, batch) in posted {
+                for e in batch { truth.apply(e) }
+                accepted.push((from, batch.clone()))
+            }
+            posted.clear()
+            for who in 0u64..3 {
+                for i in seen[who]..accepted.len() {
+                    let (from, batch) = accepted[i].clone()
+                    copies[who].receive(batch, from == who)
+                }
+                seen[who] = accepted.len()
+            }
+        }
+        for who in 0u64..3 { assert std.json.encode(copies[who].scene) == std.json.encode(truth) }
+    }
+}
+
+priv fn say(name: str, value: str) -> Phrase { Phrase { name: name.clone(), value: value.clone() } }
+
+test "words become edits" {
+    let s = shared()
+    let edits = s.obey([say("z", "7"), say("colormap", "magma"), say("contrast", "10,500.5"), say("layer", "cells"), say("zoom", "200%")]) ?? []
+    assert edits.len() == 5
+    assert s.axes[0].at == 7
+    assert s.layers[0].colormap == "magma" && s.layers[1].colormap == "gray"
+    assert s.layers[0].limits == .Some(Window { lo: 10.0, hi: 500.5 })
+    assert s.camera.zoom == 2.0 && !s.camera.home
+    let _ = s.obey([say("view", "zx"), say("colormap", "#ff8000")]) ?? []
+    assert s.order == [1, 0, 2]
+    assert s.layers[0].tint == 0xff8000
+}
+
+test "wrong words change nothing and say why" {
+    let cases = [("z", "9"), ("z", "-1"), ("y", "3"), ("contrast", "5"), ("contrast", "9,1"), ("colormap", "pink"), ("layer", "e"), ("layer", "7"), ("view", "zz"), ("zoom", "0"), ("opacity", "nan"), ("wiggle", "1")]
+    for (name, value) in cases {
+        let s = shared()
+        let before = std.json.encode(s)
+        let answer = try { s.obey([say("gamma", "0.5"), say(name, value)])? }
+        let .Err(e) = answer else { fail std.NotFound {} }
+        assert e.message.len() > 10
+        assert std.json.encode(s) == before
+    }
+}

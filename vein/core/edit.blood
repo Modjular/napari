@@ -1,0 +1,214 @@
+/// Every way to change a [[Scene]]. Edits state the new value, not the difference, so applying
+/// one twice does no harm and the last one wins.
+namespace vein.core
+
+@derive(std.Json)
+pub enum Edit {
+    Camera { camera: Camera },
+    Canvas { canvas: Canvas },
+    Pointer { at: Vec<f64> },
+    Axis { axis: u64, at: u64 },
+    Focus { axis: u64 },
+    Order { order: Vec<u64> },
+    Solid { on: bool },
+    Select { layer: u64 },
+    Set { layer: u64, to: Setting },
+    /// Moves a layer to place `to` in the list, 0 at the bottom.
+    Move { layer: u64, to: u64 },
+    Remove { layer: u64 },
+}
+
+@derive(std.Json)
+pub enum Setting {
+    Name { text: str },
+    Visible { on: bool },
+    Opacity { x: f64 },
+    Blending { name: str },
+    Gamma { x: f64 },
+    Limits { lo: f64, hi: f64 },
+    /// The ends of the contrast slider, which always include the limits.
+    Range { lo: f64, hi: f64 },
+    Colormap { name: str },
+    Tint { rgb: u32 },
+    Linear { on: bool },
+}
+
+/// What an edit overwrites: a layer (0 for the scene) and a number for the value.
+@derive(Copy, Eq, Show)
+pub struct Target { pub layer: u64, pub what: u64 }
+
+/// `None` for an edit that depends on the ones before it. Those only take effect in the order
+/// the server gives them.
+pub fn Edit.target(e: Edit) -> Option<Target> {
+    match e {
+        .Camera { .. } => .Some(Target { layer: 0, what: 0 }),
+        .Canvas { .. } => .Some(Target { layer: 0, what: 1 }),
+        .Pointer { .. } => .Some(Target { layer: 0, what: 2 }),
+        .Focus { .. } => .Some(Target { layer: 0, what: 3 }),
+        .Order { .. } => .Some(Target { layer: 0, what: 4 }),
+        .Solid { .. } => .Some(Target { layer: 0, what: 5 }),
+        .Select { .. } => .Some(Target { layer: 0, what: 6 }),
+        .Axis { axis, .. } => .Some(Target { layer: 0, what: 100 + axis }),
+        .Set { layer, to } => .Some(Target { layer, what: to.number() }),
+        .Move { .. } | .Remove { .. } => .None,
+    }
+}
+
+priv fn Setting.number(s: Setting) -> u64 {
+    match s {
+        .Name { .. } => 0,
+        .Visible { .. } => 1,
+        .Opacity { .. } => 2,
+        .Blending { .. } => 3,
+        .Gamma { .. } => 4,
+        .Limits { .. } => 5,
+        .Range { .. } => 6,
+        .Colormap { .. } => 7,
+        .Tint { .. } => 8,
+        .Linear { .. } => 9,
+    }
+}
+
+priv fn finite(xs: [f64]) -> bool {
+    for x in xs { if !x.is_finite() { return false } }
+    true
+}
+
+/// Makes a change. Whatever does not fit the scene, such as a layer somebody else just removed,
+/// is ignored.
+pub fn Scene.apply(mut s: Scene, e: Edit) {
+    let rank = s.axes.len()
+    match e {
+        .Camera { camera } => {
+            if camera.center.len() != rank || camera.angles.len() != 3 || !(camera.zoom > 0.0) { return }
+            if !(finite(camera.center) && finite(camera.angles) && camera.zoom.is_finite()) { return }
+            s.camera = camera.clone()
+        },
+        .Canvas { canvas } => {
+            let Canvas { wide, high, ratio } = canvas
+            if wide >= 1.0 && high >= 1.0 && wide <= 16384.0 && high <= 16384.0 && ratio > 0.0 && ratio <= 16.0 { s.canvas = canvas }
+        },
+        .Pointer { at } => if (at.len() == 0 || at.len() == rank) && finite(at) { s.pointer = at.clone() },
+        .Axis { axis, at } => if axis < rank { s.axes[axis].at = std.num.min(at, s.axes[axis].len - 1) },
+        .Focus { axis } => if axis < rank { s.focus = axis },
+        .Order { order } => {
+            if order.len() != rank { return }
+            for i in 0..rank { if !order.contains(i) { return } }
+            s.order = order.clone()
+            s.camera.home = true
+        },
+        .Solid { on } => {
+            if on == s.solid || (on && rank < 3) { return }
+            s.solid = on
+            s.camera.home = true
+        },
+        .Select { layer } => if layer == 0 || s.find(layer) is .Some(_) { s.selected = layer },
+        .Set { layer, to } => if s.find(layer) is .Some(i) { s.layers[i].apply(to) },
+        .Move { layer, to } => {
+            let from = s.find(layer) ?? return
+            let place = std.num.min(to, s.layers.len() - 1)
+            // Neighbors change places until the layer is there.
+            loop (at: u64 = from) {
+                if at == place { break }
+                let next = if at < place { at + 1 } else { at - 1 }
+                s.layers.swap(at, next)
+                continue(next)
+            }
+        },
+        .Remove { layer } => {
+            let i = s.find(layer) ?? return
+            let _ = s.layers.remove(i) ?? return
+            if s.selected == layer {
+                s.selected = if s.layers.len() == 0 { 0 } else { s.layers[std.num.min(i, s.layers.len() - 1)].id }
+            }
+            s.align()
+        },
+    }
+}
+
+/// Changes one setting; a value out of range is moved into it or ignored.
+pub fn Layer.apply(mut l: Layer, to: Setting) {
+    match to {
+        .Name { text } => if text.len() > 0 { l.name = text.clone() },
+        .Visible { on } => l.visible = on,
+        .Opacity { x } => if x.is_finite() { l.opacity = std.num.clamp(x, 0.0, 1.0) },
+        .Blending { name } => if blendings().contains(name) { l.blending = name.clone() },
+        .Gamma { x } => if x.is_finite() { l.gamma = std.num.clamp(x, 0.01, 10.0) },
+        .Limits { lo, hi } => {
+            if !(lo.is_finite() && hi.is_finite() && lo <= hi) { return }
+            l.limits = .Some(Window { lo, hi })
+            l.range = Window { lo: std.num.min(l.range.lo, lo), hi: std.num.max(l.range.hi, hi) }
+        },
+        .Range { lo, hi } => {
+            if !(lo.is_finite() && hi.is_finite() && lo < hi) { return }
+            let inner = l.limits ?? Window { lo, hi }
+            l.range = Window { lo: std.num.min(lo, inner.lo), hi: std.num.max(hi, inner.hi) }
+        },
+        .Colormap { name } => if name == "custom" || colormap_names().contains(name) { l.colormap = name.clone() },
+        .Tint { rgb } => {
+            l.tint = rgb & 0xffffff
+            l.colormap = "custom"
+        },
+        .Linear { on } => l.linear = on,
+    }
+}
+
+/// How a layer can be put on top of the ones below it.
+pub fn blendings() -> Vec<str> { ["translucent", "additive", "minimum", "opaque"] }
+
+/// The 256 colors of a layer.
+pub fn Layer.colors(l: Layer) -> Vec<u8> { if l.colormap == "custom" { ramp(0, l.tint) } else { colormap(l.colormap) } }
+
+// ── Copies ──────────────────────────────────────────────────────────────────────────────────
+
+/// A copy of the scene that follows the server's. Its own edits show at once; an edit from
+/// somebody else to a value this copy is still sending waits its turn and loses.
+pub struct Replica {
+    pub scene: Scene,
+    priv unsent: Vec<Edit>,
+    priv sent: Vec<Edit>,
+}
+
+pub fn Replica.new(move scene: Scene) -> Replica { Replica { scene, unsent: [], sent: [] } }
+
+pub fn Replica.make(mut r: Replica, move e: Edit) {
+    let target = e.target()
+    if target is .Some(_) {
+        r.scene.apply(e)
+        // Only the newest value matters.
+        r.unsent.retain { old => old.target() != target }
+    }
+    r.unsent.push(move e)
+}
+
+/// The edits to send next. Nothing while an earlier batch is on its way, which keeps the order.
+pub fn Replica.outgoing(mut r: Replica) -> Vec<Edit> {
+    if r.sent.len() > 0 { return [] }
+    r.sent = std.mem.take(mut r.unsent)
+    r.sent.clone()
+}
+
+priv fn touches(edits: [Edit], target: Target) -> bool {
+    for e in edits { if e.target() is .Some(t) && t == target { return true } }
+    false
+}
+
+/// Takes a batch the server accepted, in the server's order. `mine` marks this copy's own.
+pub fn Replica.receive(mut r: Replica, edits: [Edit], mine: bool) {
+    if mine { r.sent = [] }
+    for e in edits {
+        match e.target() {
+            .Some(t) => if !mine && !touches(r.sent, t) && !touches(r.unsent, t) { r.scene.apply(e) },
+            .None => r.scene.apply(e),
+        }
+    }
+}
+
+/// Starts over from the server's scene after a lost connection, keeping what was not sent yet.
+pub fn Replica.restart(mut r: Replica, move scene: Scene) {
+    r.scene = move scene
+    let waiting = std.mem.take(mut r.sent)
+    waiting.append_move(std.mem.take(mut r.unsent))
+    // An edit that depends on its place may have arrived; making it twice could do harm.
+    for e in move waiting { if e.target() is .Some(_) { r.make(move e) } }
+}

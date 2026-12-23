@@ -1,85 +1,47 @@
+/// Reading: every open image behind one cache of decoded chunks.
 namespace vein
 
-/// Where the pixels of one resolution level come from.
-pub enum Backing {
-    Zarr { array: vein.zarr.Array },
-    Tiff { level: vein.tiff.Level },
-    /// The whole image, decoded.
-    Raw { bytes: Vec<u8> },
-    /// Every second row and column of the level before it, averaged.
-    Half,
-}
-
-/// One resolution level. Dimensions are the leading axes, Y, X and, for color, the samples.
-pub struct Level {
-    pub shape: Vec<u64>,
-    pub chunk: Vec<u64>,
-    pub backing: Backing,
-    /// Full resolution pixels per pixel of this level.
-    pub fy: f64,
-    pub fx: f64,
-}
-
-/// One opened file or zarr image.
-pub struct Source {
-    pub name: str,
-    pub sample: Sample,
-    /// Interleaved samples per pixel: 1, or 3 and 4 for color.
-    pub comps: u64,
-    pub axes: Vec<str>,
-    /// Highest resolution first.
-    pub levels: Vec<Level>,
-    /// World units per pixel and the position of the first pixel, in Y and X.
-    pub scale: (f64, f64),
-    pub translate: (f64, f64),
-    pub channel_axis: Option<u64>,
-    pub channels: Vec<vein.zarr.Channel>,
-    pub notes: Vec<str>,
-}
-
-/// What the viewer lists as one layer: a source, or one channel of it.
+/// One layer of the viewer: a source, or one channel of it. The scene numbers its layers from 1 in
+/// this order.
 @derive(Copy)
-pub struct Layer { pub source: u64, pub channel: Option<u64> }
+pub struct Channel { pub source: u64, pub channel: Option<u64> }
 
 @derive(Copy, Eq, Hash)
-priv enum Kind { Chunk, Index, Tile }
+priv enum Part { Chunk, Index, Tile }
 
 @derive(Copy, Eq, Hash)
-priv struct Key { source: u64, level: u64, kind: Kind, plane: u64, at: u64 }
+priv struct Key { source: u64, level: u64, part: Part, plane: u64, at: u64 }
 
 priv const LOCKS: u64 = 64
 
 /// Every open image, with the decoded chunks they share.
 pub struct Library {
     pub sources: Vec<Source>,
-    pub layers: Vec<Layer>,
+    pub layers: Vec<Channel>,
     priv cache: Mutex<cache.Cache<Key, Vec<u8>>>,
     /// Held while a chunk is decoded, so two requests never decode the same one.
     priv busy: Vec<Mutex<u64>>,
 }
 
-priv fn bad(message: str) -> Bad { Bad { message: message.clone() } }
-
-// ── Opening ─────────────────────────────────────────────────────────────────────────────────
 
 /// Opens `paths`. `split` names an axis to show as one layer per channel, counted as numpy does.
 pub fn Library.open(paths: [str], split: Option<i64>, cache_bytes: u64) -> Library needs { std.sys.Fs } fails { Bad } {
     let sources: Vec<Source> = []
-    let layers: Vec<Layer> = []
+    let layers: Vec<Channel> = []
     for path in paths {
         let s = open_source(path)?
         if split is .Some(axis) {
             let rank = s.levels[0].shape.len().to_i64()
             let at = if axis < 0 { axis + rank } else { axis }
-            if at < 0 || at >= s.axes.len().to_i64() {
+            if at < 0 || at >= s.axes.len().to_i64() - 2 {
                 fail bad("--channel-axis $axis does not name a leading axis of $path")
             }
             s.channel_axis = .Some(at.to_u64())
         }
         if s.channel_axis is .Some(c) {
-            for i in 0..s.levels[0].shape[c] { layers.push(Layer { source: sources.len(), channel: .Some(i) }) }
+            for i in 0..s.levels[0].shape[c] { layers.push(Channel { source: sources.len(), channel: .Some(i) }) }
         } else {
-            layers.push(Layer { source: sources.len(), channel: .None })
+            layers.push(Channel { source: sources.len(), channel: .None })
         }
         sources.push(move s)
     }
@@ -97,129 +59,207 @@ pub fn Library.close(move lib: Library) {
     Vec.drain_with<Mutex<u64>>(move busy) { move m => { let _ = Mutex.into_inner(move m) } }
 }
 
-priv fn file_name(path: str) -> str {
-    let out = path.clone()
-    for part in path.split("/") { if part.len() > 0 { out = part.clone() } }
+// ── Planes ──────────────────────────────────────────────────────────────────────────────────
+
+/// A flat cut through a source: the axes that become rows and columns, and a full resolution
+/// position on every axis, which those two ignore.
+pub struct Plane { pub source: u64, pub row: u64, pub col: u64, pub at: Vec<u64>, pub levels: Vec<vein.core.Level> }
+
+priv fn Library.channel(lib: Library, layer: u64) -> Channel fails { Bad } {
+    if layer == 0 || layer > lib.layers.len() { fail bad("no such layer") }
+    lib.layers[layer - 1]
+}
+
+/// The cut a viewer names by a layer's own axes, which leave out the channel axis.
+pub fn Library.plane(lib: Library, layer: u64, row: u64, col: u64, index: [u64]) -> Plane fails { Bad } {
+    let Channel { source, channel } = lib.channel(layer)?
+    let s = lib.sources[source]
+    let at = index.to_vec()
+    let (r, c) = (row, col)
+    if s.channel_axis is .Some(axis) && channel is .Some(n) {
+        at.insert(axis, n) catch { std.NotFound { .. } => fail bad("wrong number of axes") }
+        if r >= axis { r += 1 }
+        if c >= axis { c += 1 }
+    }
+    let rank = s.axes.len()
+    if at.len() != rank || r >= rank || c >= rank || r == c { fail bad("wrong number of axes") }
+    at[r] = 0
+    at[c] = 0
+    for i in 0..rank { if at[i] >= s.levels[0].shape[i] { fail bad("index out of range") } }
+    Plane { source, row: r, col: c, at, levels: s.raster(.None).pyramid(r, c) }
+}
+
+/// The pixels of a source as the viewer plans them, without the axis `drop`.
+pub fn Source.raster(s: Source, drop: Option<u64>) -> vein.core.Raster {
+    let levels: Vec<Vec<u64>> = []
+    for l in s.levels {
+        let shape: Vec<u64> = []
+        for i in 0..s.axes.len() { if !(drop is .Some(d) && d == i) { shape.push(l.shape[i]) } }
+        levels.push(shape)
+    }
+    vein.core.Raster { dtype: s.sample.wire(), comps: s.comps, levels }
+}
+
+/// Pixels of a tile and its size.
+pub struct Tile { pub h: u64, pub w: u64, pub bytes: Vec<u8> }
+
+/// Reads one tile in the sample type the viewer receives.
+pub fn Library.tile(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Tile needs { std.sys.Fs } fails { Bad } {
+    if level >= p.levels.len() { fail bad("no such level") }
+    let l = p.levels[level]
+    if ty > l.h / vein.core.TILE || tx > l.w / vein.core.TILE { fail bad("no such tile") }
+    let (h, w) = extent(l, ty, tx)
+    if h == 0 || w == 0 { fail bad("no such tile") }
+    Tile { h, w, bytes: lib.pixels(p, level, ty, tx)? }
+}
+
+/// Height and width of a tile, cropped to the level.
+priv fn extent(l: vein.core.Level, ty: u64, tx: u64) -> (u64, u64) {
+    let (top, left) = (ty * vein.core.TILE, tx * vein.core.TILE)
+    (
+        if top >= l.h { 0 } else { std.num.min(l.h - top, vein.core.TILE) },
+        if left >= l.w { 0 } else { std.num.min(l.w - left, vein.core.TILE) },
+    )
+}
+
+priv fn Library.pixels(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    if p.levels[level].derived { return lib.halved(p, level, ty, tx)? }
+    to_wire(lib.gather(p, level, ty, tx)?, lib.sources[p.source].sample)
+}
+
+/// Assembles a tile from the stored chunks it overlaps, in the file's own sample type.
+priv fn Library.gather(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    let s = lib.sources[p.source]
+    let l = s.levels[level]
+    let rank = s.axes.len()
+    let item = s.sample.size()
+    let (h, w) = extent(p.levels[level], ty, tx)
+    let out = Vec.zeroed_u8(h * w * s.comps * item)
+    // Items from one position to the next along every dimension of a chunk.
+    let stride = Vec.filled<u64>(l.shape.len(), 1)
+    for i in 1..l.shape.len() {
+        let k = l.shape.len() - 1 - i
+        stride[k] = stride[k + 1] * l.chunk[k + 1]
+    }
+    let grid = Vec.filled<u64>(l.shape.len(), 0)
+    let base: u64 = 0
+    for i in 0..rank {
+        if i == p.row || i == p.col { continue }
+        // A pyramid may also shrink along the other axes.
+        let k = std.num.min(p.at[i] * l.shape[i] / s.levels[0].shape[i], l.shape[i] - 1)
+        grid[i] = k / l.chunk[i]
+        base += k % l.chunk[i] * stride[i]
+    }
+    // Color samples may be spread over several chunks.
+    let deep = if s.comps > 1 { l.chunk[rank] } else { 1 }
+    let (tall, wide) = (l.chunk[p.row], l.chunk[p.col])
+    let (top, left) = (ty * vein.core.TILE, tx * vein.core.TILE)
+    for cy in top / tall..(top + h - 1) / tall + 1 {
+        for cx in left / wide..(left + w - 1) / wide + 1 {
+            for cs in 0..(s.comps + deep - 1) / deep {
+                grid[p.row] = cy
+                grid[p.col] = cx
+                if s.comps > 1 { grid[rank] = cs }
+                let y0 = std.num.max(top, cy * tall)
+                let x0 = std.num.max(left, cx * wide)
+                let how = Copy {
+                    from: base + (y0 - cy * tall) * stride[p.row] + (x0 - cx * wide) * stride[p.col],
+                    from_row: stride[p.row],
+                    from_pixel: stride[p.col],
+                    to: ((y0 - top) * w + (x0 - left)) * s.comps + cs * deep,
+                    to_row: w * s.comps,
+                    to_pixel: s.comps,
+                    rows: std.num.min(top + h, (cy + 1) * tall) - y0,
+                    cols: std.num.min(left + w, (cx + 1) * wide) - x0,
+                    run: std.num.min(deep, s.comps - cs * deep),
+                    item,
+                }
+                lib.copy_chunk(p.source, level, grid, how, mut out)?
+            }
+        }
+    }
     move out
 }
 
-/// Opens one path, choosing the reader by what the file holds rather than by its name.
-pub fn open_source(path: str) -> Source needs { std.sys.Fs } fails { Bad } {
-    let stat = std.sys.Fs.stat(path) catch { e => fail Bad.of_io(e, path) }
-    let s = if stat.kind is .Dir {
-        if !vein.zarr.is_store(path) { fail bad("$path is a folder but not a zarr store") }
-        from_zarr(vein.zarr.open(path)?)?
-    } else {
-        let head = try {
-            let fd = std.sys.Fs.open(path, .Read)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.read_exact_at(fd, 0, std.num.min(std.sys.Fs.size(fd)?, 16))?
-        } catch { e => fail Bad.of_io(e, path) }
-        if vein.tiff.is_tiff(head) { from_tiff(path)? } else { from_raster(path)? }
+/// Averages the four tiles of the level below that make up this one.
+@overflow(wrap)
+priv fn Library.halved(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    let s = lib.sources[p.source]
+    let plane = p.row * 64 + p.col
+    for i in 0..p.at.len() { plane = plane * s.levels[0].shape[i] + p.at[i] }
+    let across = p.levels[level].w / vein.core.TILE + 1
+    let key = Key { source: p.source, level, part: .Tile, plane, at: ty * across + tx }
+    if lib.recall(key) is .Some(hit) { return move hit }
+    let kind = s.sample.wire()
+    let (h, w) = extent(p.levels[level], ty, tx)
+    let out = Vec.zeroed_u8(h * w * s.comps * kind.size())
+    for qy in 0u64..2 {
+        for qx in 0u64..2 {
+            let (ch, cw) = extent(p.levels[level - 1], ty * 2 + qy, tx * 2 + qx)
+            if ch == 0 || cw == 0 { continue }
+            let part = lib.pixels(p, level - 1, ty * 2 + qy, tx * 2 + qx)?
+            let to = qy * vein.core.TILE / 2 * w + qx * vein.core.TILE / 2
+            halve(part, ch, cw, s.comps, kind, mut out, to, w)
+        }
     }
-    let _ = product(s.levels[0].shape)?
-    add_halves(mut s)
-    move s
+    lib.keep(key, out.clone())
+    move out
 }
 
-/// napari's rule: a last axis of 3 or 4 is color when the two before it are longer than 30.
-priv fn looks_rgb(shape: [u64]) -> bool {
-    let n = shape.len()
-    n > 2 && (shape[n - 1] == 3 || shape[n - 1] == 4) && shape[n - 2] > 30 && shape[n - 3] > 30
+// ── Data range ──────────────────────────────────────────────────────────────────────────────
+
+/// The lowest and highest finite values of one plane, or `None` when it has none. Planes larger
+/// than 16 tiles are sampled on an even grid at the smallest stored level.
+pub fn Library.plane_range(lib: Library, p: Plane) -> Option<(f64, f64)> needs { std.sys.Fs } fails { Bad } {
+    let level: u64 = 0
+    for i in 0..p.levels.len() { if !p.levels[i].derived { level = i } }
+    let rows = (p.levels[level].h + vein.core.TILE - 1) / vein.core.TILE
+    let cols = (p.levels[level].w + vein.core.TILE - 1) / vein.core.TILE
+    let (ny, nx) = (std.num.min(rows, 4), std.num.min(cols, 4))
+    let kind = lib.sources[p.source].sample.wire()
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for j in 0..ny {
+        for i in 0..nx {
+            let ty = if ny > 1 { j * (rows - 1) / (ny - 1) } else { 0 }
+            let tx = if nx > 1 { i * (cols - 1) / (nx - 1) } else { 0 }
+            let bytes = lib.pixels(p, level, ty, tx)?
+            for k in 0..bytes.len() / kind.size() {
+                let v = value_at(bytes, k, kind)
+                if !v.is_finite() { continue }
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    }
+    if lo <= hi { .Some((lo, hi)) } else { .None }
 }
 
-priv fn from_zarr(move image: vein.zarr.Image) -> Source fails { Bad } {
-    let vein.zarr.Image { name, levels: arrays, axes, scale, translate, channel_axis, channels, notes } = move image
-    let rank = arrays[0].shape.len()
-    let rgb = axes.len() == 0 && looks_rgb(arrays[0].shape)
-    let lead = rank.checked_sub(if rgb { 3 } else { 2 }) ?? fail bad("$name has $rank dimension; an image needs at least 2")
-    for n in arrays[0].shape { if n == 0 { fail bad("$name is empty") } }
-    let names: Vec<str> = []
-    for i in 0..lead {
-        names.push(if axes.len() == rank { axes[i].clone() }
-            else if arrays[0].names.len() == rank && arrays[0].names[i].len() > 0 { arrays[0].names[i].clone() }
-            else { "$i" })
+/// The contrast limits a layer opens with, as napari picks them: the whole range for bytes,
+/// otherwise the extremes of the first, middle and last plane.
+pub fn Library.first_range(lib: Library, layer: u64) -> (f64, f64) needs { std.sys.Fs } fails { Bad } {
+    let s = lib.sources[lib.channel(layer)?.source]
+    if s.sample == .U8 { return (0.0, 255.0) }
+    if s.sample == .Bool { return (0.0, 1.0) }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for part in 0u64..3 {
+        let index: Vec<u64> = []
+        for i in 0..s.axes.len() {
+            if s.channel_axis is .Some(c) && c == i { continue }
+            index.push((s.levels[0].shape[i] - 1) * part / 2)
+        }
+        let rank = index.len()
+        if part > 0 && rank == 2 { break }
+        if lib.plane_range(lib.plane(layer, rank - 2, rank - 1, index)?)? is .Some((a, b)) {
+            if a < lo { lo = a }
+            if b > hi { hi = b }
+        }
     }
-    let sample = arrays[0].sample
-    let comps = if rgb { arrays[0].shape[rank - 1] } else { 1 }
-    let levels: Vec<Level> = []
-    for a in move arrays {
-        levels.push(Level { shape: a.shape.clone(), chunk: a.chunk.clone(), fy: 1.0, fx: 1.0, backing: .Zarr { array: move a } })
-    }
-    let spacing: (f64, f64) = if scale.len() == rank { (scale[lead], scale[lead + 1]) } else { (1.0, 1.0) }
-    let origin: (f64, f64) = if translate.len() == rank { (translate[lead], translate[lead + 1]) } else { (0.0, 0.0) }
-    let s = Source {
-        name, sample, comps, axes: names, levels, scale: spacing, translate: origin, channel_axis, channels, notes,
-    }
-    set_factors(mut s)
-    move s
+    widen(lo, hi)
 }
 
-priv fn from_tiff(path: str) -> Source needs { std.sys.Fs } fails { Bad } {
-    let vein.tiff.Image { axes, lead, levels: pyramid, notes } = vein.tiff.open(path)?
-    let rgb = pyramid[0].rgb
-    let sample = pyramid[0].pages[0].sample
-    let comps = if rgb { pyramid[0].pages[0].samples } else { 1 }
-    let levels: Vec<Level> = []
-    for l in move pyramid {
-        let shape = lead.clone()
-        shape.push(l.pages[0].h)
-        shape.push(l.pages[0].w)
-        if rgb { shape.push(comps) }
-        levels.push(Level { shape, chunk: l.chunk(lead.len()), fy: 1.0, fx: 1.0, backing: .Tiff { level: move l } })
-    }
-    let s = Source {
-        name: file_name(path), sample, comps, axes, levels, scale: (1.0, 1.0), translate: (0.0, 0.0),
-        channel_axis: .None, channels: [], notes,
-    }
-    set_factors(mut s)
-    move s
-}
-
-priv fn from_raster(path: str) -> Source needs { std.sys.Fs } fails { Bad } {
-    let data = std.sys.Fs.read(path) catch { e => fail Bad.of_io(e, path) }
-    let pic = vein.raster.decode(data) catch { vein.Bad { message } => fail bad("$path: $message") }
-    let shape: Vec<u64> = [pic.h, pic.w]
-    if pic.comps > 1 { shape.push(pic.comps) }
-    Source {
-        name: file_name(path), sample: pic.sample, comps: pic.comps, axes: [],
-        levels: [Level { shape: shape.clone(), chunk: shape, backing: .Raw { bytes: move pic.bytes }, fy: 1.0, fx: 1.0 }],
-        scale: (1.0, 1.0), translate: (0.0, 0.0), channel_axis: .None, channels: [], notes: [],
-    }
-}
-
-/// How much a level of `small` pixels shrinks one of `full`. Writers round sizes up or down, so a
-/// ratio within one pixel of a whole number is that number.
-priv fn factor(full: u64, small: u64) -> f64 {
-    let whole = (full + small / 2) / small
-    let off = std.f64.abs((whole * small).to_f64() - full.to_f64())
-    if whole > 0 && off < whole.to_f64() { whole.to_f64() } else { full.to_f64() / small.to_f64() }
-}
-
-priv fn set_factors(mut s: Source) {
-    let y = s.axes.len()
-    let (h, w) = (s.levels[0].shape[y], s.levels[0].shape[y + 1])
-    for l in mut s.levels {
-        l.fy = factor(h, l.shape[y])
-        l.fx = factor(w, l.shape[y + 1])
-    }
-}
-
-/// Adds computed levels until the smallest one fits a single tile.
-priv fn add_halves(mut s: Source) {
-    let y = s.axes.len()
-    loop {
-        let last = s.levels[s.levels.len() - 1]
-        if last.shape[y] <= vein.core.TILE && last.shape[y + 1] <= vein.core.TILE { return }
-        let shape = last.shape.clone()
-        shape[y] = (shape[y] + 1) / 2
-        shape[y + 1] = (shape[y + 1] + 1) / 2
-        let next = Level { shape, chunk: [], backing: .Half, fy: last.fy * 2.0, fx: last.fx * 2.0 }
-        s.levels.push(move next)
-    }
-}
-
-// ── Reading ─────────────────────────────────────────────────────────────────────────────────
+// ── Chunks ──────────────────────────────────────────────────────────────────────────────────
 
 /// A rectangle to copy out of a decoded chunk, in items of `item` bytes.
 priv struct Copy {
@@ -292,7 +332,7 @@ priv fn Library.copy_chunk(lib: Library, source: u64, level: u64, at: [u64], how
     }
     let id: u64 = 0
     for i in 0..at.len() { id = id * ((l.shape[i] + l.chunk[i] - 1) / l.chunk[i]) + at[i] }
-    let key = Key { source, level, kind: .Chunk, plane: 0, at: id }
+    let key = Key { source, level, part: .Chunk, plane: 0, at: id }
     if lib.copy_cached(key, how, mut out) { return }
     let turn = (id * 31 + level * 7 + source) % LOCKS
     let failed: Option<Bad> = lib.busy[turn].with { _ =>
@@ -333,7 +373,7 @@ priv fn Library.load_chunk(lib: Library, source: u64, level: u64, at: [u64]) -> 
     let l = lib.sources[source].levels[level]
     match l.backing {
         .Tiff { level: t } => {
-            let lead = lib.sources[source].axes.len()
+            let lead = lib.sources[source].axes.len() - 2
             // Samples stored apart are the last leading axis; pages count the axes before it.
             let split = t.pages[0].samples > 1 && !t.rgb
             let paged = if split { lead - 1 } else { lead }
@@ -353,7 +393,7 @@ priv fn Library.load_chunk(lib: Library, source: u64, level: u64, at: [u64]) -> 
                 inner = inner * per + at[i] % per
                 id = id * ((array.shape[i] + shard.outer[i] - 1) / shard.outer[i]) + at[i] / per
             }
-            let key = Key { source, level, kind: .Index, plane: 0, at: id }
+            let key = Key { source, level, part: .Index, plane: 0, at: id }
             let index = lib.recall(key) ?? {
                 let fresh = vein.zarr.read_index(array, shard, outer)?
                 lib.keep(key, fresh.clone())
@@ -361,256 +401,6 @@ priv fn Library.load_chunk(lib: Library, source: u64, level: u64, at: [u64]) -> 
             }
             vein.zarr.read_inner(array, index, outer, inner)?
         },
-        .Raw { .. } | .Half => .None,
+        .Raw { .. } => .None,
     }
-}
-
-/// Pixels of a tile and its size.
-pub struct Tile { pub h: u64, pub w: u64, pub bytes: Vec<u8> }
-
-/// Reads tile (`ty`, `tx`) of a layer. `index` gives a position on each axis in front of Y and X,
-/// in full resolution pixels, leaving out the channel axis of a split layer.
-pub fn Library.tile(lib: Library, layer: u64, level: u64, index: [u64], ty: u64, tx: u64) -> Tile
-    needs { std.sys.Fs } fails { Bad }
-{
-    let at = lib.locate(layer, index)?
-    let source = lib.layers[layer].source
-    let s = lib.sources[source]
-    if level >= s.levels.len() { fail bad("no such level") }
-    let l = s.levels[level]
-    let y = s.axes.len()
-    if ty > l.shape[y] / vein.core.TILE || tx > l.shape[y + 1] / vein.core.TILE { fail bad("no such tile") }
-    let (h, w) = extent(s, level, ty, tx)
-    if h == 0 || w == 0 { fail bad("no such tile") }
-    Tile { h, w, bytes: lib.pixels(source, level, at, ty, tx)? }
-}
-
-/// The full index of a layer's plane, with the channel of a split layer put back.
-priv fn Library.locate(lib: Library, layer: u64, index: [u64]) -> Vec<u64> fails { Bad } {
-    if layer >= lib.layers.len() { fail bad("no such layer") }
-    let s = lib.sources[lib.layers[layer].source]
-    let at = index.to_vec()
-    if s.channel_axis is .Some(axis) && lib.layers[layer].channel is .Some(c) {
-        if axis > at.len() { fail bad("wrong number of axes") }
-        at.insert(axis, c) catch { _ => fail bad("wrong number of axes") }
-    }
-    if at.len() != s.axes.len() { fail bad("wrong number of axes") }
-    for i in 0..at.len() { if at[i] >= s.levels[0].shape[i] { fail bad("index out of range") } }
-    move at
-}
-
-/// Height and width of a tile, cropped to the level.
-priv fn extent(s: Source, level: u64, ty: u64, tx: u64) -> (u64, u64) {
-    let y = s.axes.len()
-    let shape: [u64] = s.levels[level].shape
-    let (top, left) = (ty * vein.core.TILE, tx * vein.core.TILE)
-    (
-        if top >= shape[y] { 0 } else { std.num.min(shape[y] - top, vein.core.TILE) },
-        if left >= shape[y + 1] { 0 } else { std.num.min(shape[y + 1] - left, vein.core.TILE) },
-    )
-}
-
-priv fn Library.pixels(lib: Library, source: u64, level: u64, at: [u64], ty: u64, tx: u64) -> Vec<u8>
-    needs { std.sys.Fs } fails { Bad }
-{
-    let s = lib.sources[source]
-    if s.levels[level].backing is .Half { return lib.halved(source, level, at, ty, tx)? }
-    to_wire(lib.gather(source, level, at, ty, tx)?, s.sample)
-}
-
-/// Assembles a tile from the stored chunks it overlaps, in the file's own sample type.
-priv fn Library.gather(lib: Library, source: u64, level: u64, at: [u64], ty: u64, tx: u64) -> Vec<u8>
-    needs { std.sys.Fs } fails { Bad }
-{
-    let s = lib.sources[source]
-    let l = s.levels[level]
-    let y = s.axes.len()
-    let rgb = s.comps > 1
-    let item = s.sample.size()
-    let (h, w) = extent(s, level, ty, tx)
-    let out = Vec.zeroed_u8(h * w * s.comps * item)
-    let rank = l.shape.len()
-    let grid = Vec.filled<u64>(rank, 0)
-    // Items in one chunk row and one chunk plane.
-    let deep = if rgb { l.chunk[y + 2] } else { 1 }
-    let row = l.chunk[y + 1] * deep
-    let plane = l.chunk[y] * row
-    let base: u64 = 0
-    for i in 0..y {
-        // A pyramid may also shrink along the leading axes.
-        let k = std.num.min(at[i] * l.shape[i] / s.levels[0].shape[i], l.shape[i] - 1)
-        grid[i] = k / l.chunk[i]
-        base = base * l.chunk[i] + k % l.chunk[i]
-    }
-    let (top, left) = (ty * vein.core.TILE, tx * vein.core.TILE)
-    for cy in top / l.chunk[y]..(top + h - 1) / l.chunk[y] + 1 {
-        for cx in left / l.chunk[y + 1]..(left + w - 1) / l.chunk[y + 1] + 1 {
-            for cs in 0..(s.comps + deep - 1) / deep {
-                grid[y] = cy
-                grid[y + 1] = cx
-                if rgb { grid[y + 2] = cs }
-                let y0 = std.num.max(top, cy * l.chunk[y])
-                let x0 = std.num.max(left, cx * l.chunk[y + 1])
-                let y1 = std.num.min(top + h, (cy + 1) * l.chunk[y])
-                let x1 = std.num.min(left + w, (cx + 1) * l.chunk[y + 1])
-                let how = Copy {
-                    from: base * plane + (y0 - cy * l.chunk[y]) * row + (x0 - cx * l.chunk[y + 1]) * deep,
-                    from_row: row,
-                    from_pixel: deep,
-                    to: ((y0 - top) * w + (x0 - left)) * s.comps + cs * deep,
-                    to_row: w * s.comps,
-                    to_pixel: s.comps,
-                    rows: y1 - y0,
-                    cols: x1 - x0,
-                    run: std.num.min(deep, s.comps - cs * deep),
-                    item,
-                }
-                lib.copy_chunk(source, level, grid, how, mut out)?
-            }
-        }
-    }
-    move out
-}
-
-/// Averages the four tiles of the level below that make up this one.
-priv fn Library.halved(lib: Library, source: u64, level: u64, at: [u64], ty: u64, tx: u64) -> Vec<u8>
-    needs { std.sys.Fs } fails { Bad }
-{
-    let s = lib.sources[source]
-    let y = s.axes.len()
-    let plane: u64 = 0
-    for i in 0..y { plane = plane * s.levels[0].shape[i] + at[i] }
-    let across = s.levels[level].shape[y + 1] / vein.core.TILE + 1
-    let key = Key { source, level, kind: .Tile, plane, at: ty * across + tx }
-    if lib.recall(key) is .Some(hit) { return move hit }
-    let kind = s.sample.wire()
-    let (h, w) = extent(s, level, ty, tx)
-    let out = Vec.zeroed_u8(h * w * s.comps * kind.size())
-    for qy in 0u64..2 {
-        for qx in 0u64..2 {
-            let (ch, cw) = extent(s, level - 1, ty * 2 + qy, tx * 2 + qx)
-            if ch == 0 || cw == 0 { continue }
-            let part = lib.pixels(source, level - 1, at, ty * 2 + qy, tx * 2 + qx)?
-            let to = qy * vein.core.TILE / 2 * w + qx * vein.core.TILE / 2
-            halve(part, ch, cw, s.comps, kind, mut out, to, w)
-        }
-    }
-    lib.keep(key, out.clone())
-    move out
-}
-
-/// Writes the 2 by 2 block means of `src` into `dst` from pixel `to` on, in rows of `width`.
-pub fn halve(src: [u8], h: u64, w: u64, comps: u64, kind: vein.core.Dtype, mut dst: Vec<u8>, to: u64, width: u64) {
-    let row = w * comps
-    for y in 0..(h + 1) / 2 {
-        let below = if y * 2 + 1 < h { row } else { 0 }
-        for x in 0..(w + 1) / 2 {
-            let right = if x * 2 + 1 < w { comps } else { 0 }
-            for c in 0..comps {
-                // At an odd edge the last row or column counts twice.
-                let a = y * 2 * row + x * 2 * comps + c
-                let at = (to + y * width + x) * comps + c
-                if kind == .F32 {
-                    dst.put_u32_le(at * 4, mean4(src, [a, a + right, a + below, a + below + right]).to_bits())
-                } else {
-                    let sum = int_at(src, a, kind) + int_at(src, a + right, kind)
-                        + int_at(src, a + below, kind) + int_at(src, a + below + right, kind)
-                    let mean = (sum + 2) >> 2
-                    match kind {
-                        .U8 | .I8 => dst[at] = (mean & 255).to_u8(),
-                        .U16 | .I16 => dst.put_u16_le(at * 2, (mean & 0xffff).to_u16()),
-                        _ => dst.put_u32_le(at * 4, (mean & 0xffff_ffff).to_u32()),
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The mean of the finite values, or NaN when there are none.
-priv fn mean4(src: [u8], at: [u64; 4]) -> f32 {
-    let sum: f32 = 0.0
-    let n: f32 = 0.0
-    for i in at {
-        let v = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4))
-        if v.is_finite() {
-            sum += v * 0.25
-            n += 0.25
-        }
-    }
-    if n > 0.0 { sum / n } else { std.f32.from_bits(std.bytes.load_u32_le(src, at[0] * 4)) }
-}
-
-@inline
-priv fn int_at(b: [u8], i: u64, kind: vein.core.Dtype) -> i64 {
-    match kind {
-        .U8 => b[i].to_i64(),
-        .I8 => { let v = b[i].to_i64(); if v > 127 { v - 256 } else { v } },
-        .U16 => std.bytes.load_u16_le(b, i * 2).to_i64(),
-        .I16 => std.bytes.load_i16_le(b, i * 2).to_i64(),
-        .I32 => std.bytes.load_i32_le(b, i * 4).to_i64(),
-        .U32 | .F32 => std.bytes.load_u32_le(b, i * 4).to_i64(),
-    }
-}
-
-// ── Data range ──────────────────────────────────────────────────────────────────────────────
-
-/// The lowest and highest finite values of one plane, or `None` when it has none. Planes larger
-/// than 16 tiles are sampled on an even grid at the smallest stored level.
-pub fn Library.plane_range(lib: Library, layer: u64, index: [u64]) -> Option<(f64, f64)> needs { std.sys.Fs } fails { Bad } {
-    let at = lib.locate(layer, index)?
-    let source = lib.layers[layer].source
-    let s = lib.sources[source]
-    let level: u64 = 0
-    for i in 0..s.levels.len() { if !(s.levels[i].backing is .Half) { level = i } }
-    let y = s.axes.len()
-    let rows = (s.levels[level].shape[y] + vein.core.TILE - 1) / vein.core.TILE
-    let cols = (s.levels[level].shape[y + 1] + vein.core.TILE - 1) / vein.core.TILE
-    let (ny, nx) = (std.num.min(rows, 4), std.num.min(cols, 4))
-    let kind = s.sample.wire()
-    let lo = std.f64.INFINITY
-    let hi = std.f64.NEG_INFINITY
-    for j in 0..ny {
-        for i in 0..nx {
-            let ty = if ny > 1 { j * (rows - 1) / (ny - 1) } else { 0 }
-            let tx = if nx > 1 { i * (cols - 1) / (nx - 1) } else { 0 }
-            let bytes = lib.pixels(source, level, at, ty, tx)?
-            for k in 0..bytes.len() / kind.size() {
-                let v = if kind == .F32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, k * 4)).to_f64() }
-                    else { int_at(bytes, k, kind).to_f64() }
-                if !v.is_finite() { continue }
-                if v < lo { lo = v }
-                if v > hi { hi = v }
-            }
-        }
-    }
-    if lo <= hi { .Some((lo, hi)) } else { .None }
-}
-
-/// The contrast limits a layer opens with, as napari picks them: the whole range for bytes,
-/// otherwise the extremes of the first, middle and last plane.
-pub fn Library.first_range(lib: Library, layer: u64) -> (f64, f64) needs { std.sys.Fs } fails { Bad } {
-    let s = lib.sources[lib.layers[layer].source]
-    if s.sample == .U8 { return (0.0, 255.0) }
-    if s.sample == .Bool { return (0.0, 1.0) }
-    let lo = std.f64.INFINITY
-    let hi = std.f64.NEG_INFINITY
-    for part in 0u64..3 {
-        let index: Vec<u64> = []
-        for i in 0..s.axes.len() {
-            if s.channel_axis is .Some(c) && c == i { continue }
-            index.push((s.levels[0].shape[i] - 1) * part / 2)
-        }
-        if part > 0 && index.len() == 0 { break }
-        if lib.plane_range(layer, index)? is .Some((a, b)) {
-            if a < lo { lo = a }
-            if b > hi { hi = b }
-        }
-    }
-    widen(lo, hi)
-}
-
-/// A usable interval: constant data gets napari's 0 to 1 around it.
-pub fn widen(lo: f64, hi: f64) -> (f64, f64) {
-    if lo > hi { (0.0, 1.0) } else if lo == hi { (std.num.min(lo, 0.0), std.num.max(hi, 1.0)) } else { (lo, hi) }
 }

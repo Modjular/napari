@@ -1,0 +1,42 @@
+/// Everything a page can tell its viewer, in one type, so the WebAssembly boundary stays a
+/// single function that takes JSON.
+namespace vein.core
+
+@derive(std.Json)
+pub enum Act {
+    Make { edit: Edit },
+    Resize { canvas: Canvas },
+    Reset,
+    Pan { dx: f64, dy: f64 },
+    Zoom { x: f64, y: f64, by: f64 },
+    Point { x: f64, y: f64 },
+    Leave,
+    Slide { axis: u64, to: f64 },
+    Step { by: i32 },
+    Turn { by: i32 },
+    Play { axis: u64 },
+    /// A tile request ended; `ok` when its pixels are on the GPU.
+    Loaded { id: u64, ok: bool },
+    /// The server accepted a batch of edits, this viewer's own if `mine`.
+    Receive { edits: Vec<Edit>, mine: bool },
+    Restart { scene: Scene },
+}
+
+pub fn Viewer.act(mut v: Viewer, move a: Act) {
+    match move a {
+        .Make { edit } => v.make(move edit),
+        .Resize { canvas } => v.resize(canvas),
+        .Reset => v.reset(),
+        .Pan { dx, dy } => v.pan(dx, dy),
+        .Zoom { x, y, by } => v.zoom_at(x, y, by),
+        .Point { x, y } => v.point(.Some((x, y))),
+        .Leave => v.point(.None),
+        .Slide { axis, to } => v.slide(axis, to),
+        .Step { by } => v.step(by),
+        .Turn { by } => v.shift_focus(by),
+        .Play { axis } => v.play(axis),
+        .Loaded { id, ok } => v.loaded(id, ok),
+        .Receive { edits, mine } => v.receive(edits, mine),
+        .Restart { scene } => v.restart(move scene),
+    }
+}
