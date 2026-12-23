@@ -143,3 +143,4 @@ python tests/conformance.py build/vein
 
 The second one needs `numpy tifffile imagecodecs zarr numcodecs pillow` and compares every tile with
 what those libraries wrote. `tests/browser.mjs` checks real pixels in headless Chromium.
+`tests/bench.py` times overviews and 3D frames of large generated images, for one build or against another.

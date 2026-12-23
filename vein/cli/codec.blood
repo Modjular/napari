@@ -192,7 +192,7 @@ priv fn blosc_stream(codec: u8, data: [u8], mut dst: [u8]) fails { vein.Bad } {
         3 | 4 => {
             let plain = if codec == 3 { zlib(data, want)? } else { zstd(data, want)? }
             if plain.len() != want { fail bad("corrupt blosc block") }
-            for i in 0..want { dst[i] = plain[i] }
+            std.slice.copy_bytes(mut dst, plain)
             want
         },
         _ => fail bad("unknown codec in a blosc chunk"),
@@ -252,6 +252,23 @@ priv fn blosclz(src: [u8], mut dst: [u8]) -> u64 fails { vein.Bad } {
 /// item was stored as is.
 pub fn unshuffle(src: [u8], item: u64, mut dst: [u8]) {
     let count = src.len() / item
+    if item == 2 {
+        let (low, high) = (src[0..count], src[count..count * 2])
+        // Eight items at a time: spread the bytes of each plane apart and lay them over each other.
+        for i in 0..count / 8 {
+            let (a, b) = (std.bytes.load_u64_le(low, i * 8), std.bytes.load_u64_le(high, i * 8))
+            let first = spread(a) | (spread(b) << 8)
+            let second = spread(a >> 32) | (spread(b >> 32) << 8)
+            let words: [u32; 4] = [(first & 0xffff_ffff).to_u32(), (first >> 32).to_u32(), (second & 0xffff_ffff).to_u32(), (second >> 32).to_u32()]
+            std.simd.u32x4.store(std.simd.u32x4.from_array(words), mut dst, i * 16)
+        }
+        for i in count / 8 * 8..count {
+            dst[i * 2] = low[i]
+            dst[i * 2 + 1] = high[i]
+        }
+        if src.len() > count * 2 { dst[count * 2] = src[count * 2] }
+        return
+    }
     for b in 0..item {
         let plane = src[b * count..(b + 1) * count]
         let to = b
@@ -261,6 +278,14 @@ pub fn unshuffle(src: [u8], item: u64, mut dst: [u8]) {
         }
     }
     for i in count * item..src.len() { dst[i] = src[i] }
+}
+
+/// Puts a zero byte after each of the lower four bytes.
+@inline
+priv fn spread(x: u64) -> u64 {
+    let four = x & 0xffff_ffff
+    let half = (four | (four << 16)) & 0x0000_ffff_0000_ffff
+    (half | (half << 8)) & 0x00ff_00ff_00ff_00ff
 }
 
 /// Undoes a bit shuffle over a multiple of eight items: bit `k` of byte `b` of every item was

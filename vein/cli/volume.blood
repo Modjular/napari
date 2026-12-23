@@ -290,6 +290,7 @@ priv fn leaves(speed: f64) -> f64 { if speed > 0.0 { BRICK.to_f64() } else { 0.0
 
 /// The cell below a fixed position.
 @inline
+@overflow(wrap)
 priv fn whole(x: i64, len: u64) -> u64 { if x < 0 { 0 } else { std.num.min((x >> 32).to_u64(), len - 1) } }
 
 /// The value at a fixed position: between the eight voxels around it, or that of the nearest.

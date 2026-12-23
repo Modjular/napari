@@ -67,7 +67,7 @@ fi
 
 if [ "$(uname -s)" != Linux ]; then
     if [ "$mode" = portable ]; then echo "portable builds are made on Linux" >&2; exit 1; fi
-    blood build cli -o build/vein
+    blood build cli --opt 3 -o build/vein
     exit
 fi
 
@@ -82,7 +82,7 @@ if [ "$mode" = portable ]; then
 else
     linking_cc "" "$note"
 fi
-BLOOD_CC="$PWD/build/cc" blood build cli -o build/vein
+BLOOD_CC="$PWD/build/cc" blood build cli --opt 3 -o build/vein
 
 if command -v objdump >/dev/null; then
     versions=$(objdump -p build/vein | grep -o 'GLIBC_[0-9A-Z][0-9A-Z_.]*' | sort -Vu)
