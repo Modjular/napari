@@ -90,6 +90,9 @@ pub fn Source.raster(s: Source, drop: Option<u64>) -> vein.core.Raster {
 /// Pixels of a tile and its size.
 pub struct Tile { pub h: u64, pub w: u64, pub bytes: Vec<u8> }
 
+/// The most stored pixels worth reading for one tile of an overview or one volume, which takes some ten seconds.
+pub const LARGEST: f64 = 17179869184.0
+
 /// Reads one tile in the sample type the viewer receives.
 pub fn Library.tile(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Tile needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     if level >= p.levels.len() { fail bad("no such level") }
@@ -97,6 +100,10 @@ pub fn Library.tile(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Til
     if ty > l.h / vein.core.TILE || tx > l.w / vein.core.TILE { fail bad("no such tile") }
     let (h, w) = extent(l, ty, tx)
     if h == 0 || w == 0 { fail bad("no such tile") }
+    let stored = level
+    while p.levels[stored].derived { stored -= 1 }
+    let part = area(p.levels[stored], ty, tx, 1 << (level - stored))
+    if stored < level && part.h.to_f64() * part.w.to_f64() > LARGEST { fail bad("too large for an overview: zoom in, or store smaller levels in the file") }
     Tile { h, w, bytes: lib.pixels(p, level, ty, tx)? }
 }
 

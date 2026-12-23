@@ -203,6 +203,7 @@ priv fn parse_page(mut c: Cursor, fd: std.os.Fd, at: u64) -> Parsed needs { std.
     p.offsets.truncate(blocks)
     p.counts.truncate(blocks)
     if p.compression == 1 && !p.tiled { split_strips(mut p) }
+    if p.block_w > p.w + 65536 || p.block_h > p.h + 65536 { fail bad("the TIFF tiles are far larger than the image") }
     if vein.product([p.block_w, p.block_h, p.samples, p.sample.size()])? > MAX_BLOCK_BYTES { fail bad("a TIFF strip or tile is too large") }
     Parsed { page: move p, text, next }
 }

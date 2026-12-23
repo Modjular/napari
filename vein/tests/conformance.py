@@ -260,7 +260,7 @@ def halved(plane, rgb):
 
 class Server:
     def __init__(self, binary, path):
-        self.process = subprocess.Popen([binary, 'show', str(path)], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.process = subprocess.Popen([binary, 'show', *map(str, path if isinstance(path, list) else [path])], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.base = None
         for line in self.process.stdout:
             if found := re.search(r'(http://\S+)/\?token=(\w+)', line):
@@ -582,13 +582,43 @@ def check_volumes(binary, root):
             server.close()
 
 
+def check_extremes(binary, root):
+    """Opens images too long or too large to read in full."""
+
+    def opened(name, shape):
+        path = root / f'{name}.zarr'
+        array = zarr.create_array(str(path), shape=shape, dtype='u2', chunks=(2, 60, 70)[-len(shape):], zarr_format=2, fill_value=40000)
+        array[tuple(slice(0, 40) for _ in shape)] = 50000
+        return Server(binary, path)
+
+    server = opened('long', (2_000_000, 60, 70))
+    try:
+        server.post('/api/edit', {'client': 'a', 'edits': [{'Solid': {'on': True}}, {'Set': {'layer': 1, 'to': {'Limits': {'lo': 0, 'hi': 50000}}}}]})
+        camera = {'home': False, 'center': [1e6, 30, 35], 'zoom': 1, 'angles': [0, 0, 0]}
+        raw = server.post('/api/shot', {'id': 1, 'canvas': {'wide': 50, 'high': 40, 'ratio': 1}, 'camera': camera, 'coarse': True})
+        assert np.asarray(Image.open(io.BytesIO(raw)).convert('L')).min() > 180, 'a long stack in 3D is dark'
+    finally:
+        server.close()
+    server = opened('wide', (600, 10**11))
+    try:
+        assert np.frombuffer(server.get('/api/tile/1/0/0/9?c=0,1&i=0,0'), 'u2').max() == 40000
+        try:
+            server.get('/api/tile/1/27/0/0?c=0,1&i=0,0')
+        except RuntimeError as error:
+            assert 'too large for an overview' in str(error), error
+        else:
+            raise AssertionError('made an overview of 60 trillion pixels')
+    finally:
+        server.close()
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2] if len(sys.argv) > 2 else ''
     root = Path(tempfile.mkdtemp(prefix='vein-'))
     try:
         cases = [c for make in (tiff_cases, zarr_cases, raster_cases, numpy_cases) for c in make(root) if only in c[0]]
-        extra = [f for f in (check_painting, check_positions, check_volumes) if only in f.__name__]
+        extra = [f for f in (check_painting, check_positions, check_volumes, check_extremes) if only in f.__name__]
 
         def run(case):
             try:
