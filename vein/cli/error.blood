@@ -12,4 +12,7 @@ pub fn Bad.of_io(e: std.sys.IoError, path: str) -> Bad {
     Bad { message: "$at: ${e.kind.message()}" }
 }
 
+/// What a request gets whose layer somebody else has just removed.
+pub const GONE: str = "the layer is gone"
+
 priv fn bad(message: str) -> Bad { Bad { message: message.clone() } }

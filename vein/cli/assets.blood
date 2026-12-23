@@ -22,7 +22,7 @@ priv const FILE_0: str = r#"// The page around the viewer model. The model, writ
 
 import * as blood from './blood.js'
 import * as gpu from './gpu.js'
-import { $, Refused, bytes, client, follow, notice, post, trouble } from './link.js'
+import { $, Refused, bytes, client, follow, notice, post, refused } from './link.js'
 import { autoContrast, pick, remove, showPanel, showProbe, solid, toggleSelected, tool, undo, use } from './panel.js'
 
 const canvas = $('view')
@@ -69,7 +69,7 @@ async function load(l) {
     gpu.store(l, await bytes(`/api/tile/${l.layer}/${l.level}/${l.ty}/${l.tx}?c=${l.row},${l.col}&i=${l.index}&as=${l.labels ? 'labels' : 'image'}&v=${session}.${l.version}`))
     ok = true
   } catch (error) {
-    trouble(error.message)
+    refused(error)
   }
   tell({ Loaded: { id: l.id, ok } })
 }
@@ -85,7 +85,7 @@ async function shoot(shot) {
       gpu.hang(picture)
     }
   } catch (error) {
-    trouble(error.message)
+    refused(error)
   }
   tell('Shown')
 }
@@ -94,7 +94,7 @@ let last = Promise.resolve()
 
 /** Posts one request after the other, so the server sees them in the order they were made. */
 export function send(path, body) {
-  last = last.then(() => post(path, body)).catch((error) => trouble(error.message))
+  last = last.then(() => post(path, body)).catch(refused)
 }
 
 // ── Pointer and keys ────────────────────────────────────────────────────────────────────────
@@ -870,7 +870,12 @@ if (address.searchParams.has('token')) {
 const headers = { Authorization: `Bearer ${sessionStorage.getItem('token') ?? ''}` }
 
 /** The server understood a request and will not do it. */
-export class Refused extends Error {}
+export class Refused extends Error {
+  constructor(message, status) {
+    super(message)
+    this.status = status
+  }
+}
 
 export function notice(text) {
   $('notice').textContent = text
@@ -878,6 +883,8 @@ export function notice(text) {
 }
 
 export const trouble = (text) => ($('trouble').textContent = text)
+/** Tells why a request of the page's own failed. That its layer was removed meanwhile is no trouble. */
+export const refused = (error) => error.status === 410 || trouble(error.message)
 const LOST = 'no connection to the server, trying again…'
 
 const pause = (ms) => new Promise((done) => setTimeout(done, ms))
@@ -897,9 +904,9 @@ async function reach(path, options) {
     if (answer.ok) return answer
     if (answer.status === 401) {
       notice('This address is not valid any more. Open the one vein printed in the terminal, including its token.')
-      throw new Refused('not authorized')
+      throw new Refused('not authorized', 401)
     }
-    if (answer.status !== 503) throw new Refused((await answer.text()).trim())
+    if (answer.status !== 503) throw new Refused((await answer.text()).trim(), answer.status)
     await pause(wait)
   }
 }

@@ -15,7 +15,12 @@ if (address.searchParams.has('token')) {
 const headers = { Authorization: `Bearer ${sessionStorage.getItem('token') ?? ''}` }
 
 /** The server understood a request and will not do it. */
-export class Refused extends Error {}
+export class Refused extends Error {
+  constructor(message, status) {
+    super(message)
+    this.status = status
+  }
+}
 
 export function notice(text) {
   $('notice').textContent = text
@@ -23,6 +28,8 @@ export function notice(text) {
 }
 
 export const trouble = (text) => ($('trouble').textContent = text)
+/** Tells why a request of the page's own failed. That its layer was removed meanwhile is no trouble. */
+export const refused = (error) => error.status === 410 || trouble(error.message)
 const LOST = 'no connection to the server, trying again…'
 
 const pause = (ms) => new Promise((done) => setTimeout(done, ms))
@@ -42,9 +49,9 @@ async function reach(path, options) {
     if (answer.ok) return answer
     if (answer.status === 401) {
       notice('This address is not valid any more. Open the one vein printed in the terminal, including its token.')
-      throw new Refused('not authorized')
+      throw new Refused('not authorized', 401)
     }
-    if (answer.status !== 503) throw new Refused((await answer.text()).trim())
+    if (answer.status !== 503) throw new Refused((await answer.text()).trim(), answer.status)
     await pause(wait)
   }
 }

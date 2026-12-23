@@ -3,7 +3,7 @@
 
 import * as blood from './blood.js'
 import * as gpu from './gpu.js'
-import { $, Refused, bytes, client, follow, notice, post, trouble } from './link.js'
+import { $, Refused, bytes, client, follow, notice, post, refused } from './link.js'
 import { autoContrast, pick, remove, showPanel, showProbe, solid, toggleSelected, tool, undo, use } from './panel.js'
 
 const canvas = $('view')
@@ -50,7 +50,7 @@ async function load(l) {
     gpu.store(l, await bytes(`/api/tile/${l.layer}/${l.level}/${l.ty}/${l.tx}?c=${l.row},${l.col}&i=${l.index}&as=${l.labels ? 'labels' : 'image'}&v=${session}.${l.version}`))
     ok = true
   } catch (error) {
-    trouble(error.message)
+    refused(error)
   }
   tell({ Loaded: { id: l.id, ok } })
 }
@@ -66,7 +66,7 @@ async function shoot(shot) {
       gpu.hang(picture)
     }
   } catch (error) {
-    trouble(error.message)
+    refused(error)
   }
   tell('Shown')
 }
@@ -75,7 +75,7 @@ let last = Promise.resolve()
 
 /** Posts one request after the other, so the server sees them in the order they were made. */
 export function send(path, body) {
-  last = last.then(() => post(path, body)).catch((error) => trouble(error.message))
+  last = last.then(() => post(path, body)).catch(refused)
 }
 
 // ── Pointer and keys ────────────────────────────────────────────────────────────────────────

@@ -70,7 +70,7 @@ priv layer Api(session: vein.Session, token: str): http.WorkerHandler needs { ht
             return http.Outcome.Sse { head: http.ResponseHead.new(200), config: http.SseConfig { max_queue_bytes: 8 << 20, heartbeat_ms: HEARTBEAT_MS } }
         }
         let r = try { answer(session, meta.route_id, req)? } catch {
-            vein.Bad { message } => http.Response.text(422, message),
+            vein.Bad { message } => http.Response.text(if message == vein.GONE { 410 } else { 422 }, message),
         }
         http.Outcome.Reply(r.with_header("X-Content-Type-Options", "nosniff"))
     }

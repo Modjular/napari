@@ -36,7 +36,7 @@ def check(server, call):
     except TimeoutError:
         return 'no answer'
     except Exception as error:
-        if server.process.poll() is None and (': 422 ' in str(error) or 'Error 422' in str(error)):
+        if server.process.poll() is None and any(f'{kind} {status}' in str(error) for kind in (':', 'Error') for status in (410, 422)):
             return None
         time.sleep(0.2)
         if server.process.poll() is not None:

@@ -8,7 +8,7 @@ priv const BAND: u64 = 512
 /// Part `n` of the file for a layer.
 pub fn Session.part(s: Session, layer: u64, n: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let scene = s.now().scene
-    let l = scene.layers[scene.find(layer) ?? fail bad("no such layer")]
+    let l = scene.layers[scene.find(layer) ?? fail bad(GONE)]
     if l.marks is .Some(m) {
         if n > 0 { return [] }
         let text: [u8] = if l.kind == .Surface { mesh(m) } else { table(l.kind, m) }

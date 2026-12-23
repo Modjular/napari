@@ -134,7 +134,7 @@ priv fn Vault.keep(mut v: Vault, move fresh: Volume, wants: [Want]) {
 priv fn Session.load(s: Session, want: Want) -> Volume needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let Want { subject, cut, depth, room, .. } = want.clone()
     let scene = s.now().scene
-    let i = scene.find(subject.layer) ?? fail bad("the layer is gone")
+    let i = scene.find(subject.layer) ?? fail bad(GONE)
     let l = scene.layers[i]
     let .Some(raster) = l.raster else { fail bad("${l.name} has no pixels") }
     let flat = raster.pyramid(cut.row, cut.col)

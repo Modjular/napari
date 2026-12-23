@@ -89,7 +89,9 @@ pub fn Session.named(s: Session, text: str) -> u64 fails { Bad } {
 /// slice on screen. The first kind never replaces limits the layer already has.
 pub fn Session.fit_contrast(s: Session, layer: u64, slice: bool) needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let scene = s.now().scene
-    let l = scene.layers[scene.find(layer) ?? fail bad("no such layer")]
+    let l = scene.layers[scene.find(layer) ?? fail bad(GONE)]
+    // A browser asks for every new image, which may be labels by now.
+    if !slice && l.kind != .Image { return }
     let source = if l.raster is .Some(r) && l.kind == .Image { r.source } else { fail bad("${l.name} has no contrast") }
     if !slice && l.limits is .Some(_) { return }
     let (lo, hi) = if slice {
@@ -124,7 +126,7 @@ pub fn Session.is_labels(s: Session, layer: u64) -> bool {
 priv struct Origin { labels: bool, raster: vein.core.Raster }
 
 priv fn origin(scene: vein.core.Scene, layer: u64) -> Origin fails { Bad } {
-    let l = scene.layers[scene.find(layer) ?? fail bad("no such layer")]
+    let l = scene.layers[scene.find(layer) ?? fail bad(GONE)]
     let raster = if l.raster is .Some(r) { r.clone() } else { fail bad("${l.name} has no pixels") }
     Origin { labels: l.kind == .Labels, raster }
 }

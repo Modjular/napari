@@ -48,6 +48,8 @@ async function check(name, args, body, options = {}) {
   context.on('page', (p) => {
     p.on('pageerror', (e) => errors.push(e.message))
     p.on('console', (m) => {
+      // Somebody removed a layer that was still loading.
+      if (m.text().includes('status of 410')) return
       if (m.type() === 'error' || /INVALID|error/i.test(m.text())) errors.push(m.text())
     })
   })
@@ -227,12 +229,15 @@ await check('the API needs the token', ['ramp.tif'], async (page, server) => {
   const ask = (path) => fetch(base + path, { headers: { Authorization: `Bearer ${token}` } })
   assert.equal((await ask('api/tile/1/0/0/0?c=1,2&i=0,0,0')).status, 200)
   const at = 'c=1,2&i=0,0,0'
-  for (const path of [`tile/9/0/0/0?${at}`, `tile/0/0/0/0?${at}`, `tile/1/99/0/0?${at}`, `tile/1/0/50/0?${at}`, 'tile/1/0/0/0?c=1,2&i=9,0,0', 'tile/1/0/0/0?c=1,1&i=0,0,0', 'tile/1/0/0/0?c=1,7&i=0,0,0', 'tile/1/0/0/0?i=0,0,0', 'tile/1/0/0/0', `tile/1/0/0/x?${at}`, `tile/1/0/99999999999999999999/0?${at}`]) {
+  for (const path of [`tile/1/99/0/0?${at}`, `tile/1/0/50/0?${at}`, 'tile/1/0/0/0?c=1,2&i=9,0,0', 'tile/1/0/0/0?c=1,1&i=0,0,0', 'tile/1/0/0/0?c=1,7&i=0,0,0', 'tile/1/0/0/0?i=0,0,0', 'tile/1/0/0/0', `tile/1/0/0/x?${at}`, `tile/1/0/99999999999999999999/0?${at}`]) {
     assert.equal((await ask(`api/${path}`)).status, 422, path)
   }
   const post = (path, body, bearer = token) => fetch(base + path, { method: 'POST', body, headers: { Authorization: `Bearer ${bearer}` } })
   for (const path of ['api/edit', 'api/set', 'api/contrast/1']) assert.equal((await post(path, '{}', 'nope')).status, 401, path)
-  for (const [path, body] of [['api/edit', 'x'], ['api/edit', '{}'], ['api/set', '[1]'], ['api/contrast/7', '']]) assert.equal((await post(path, body)).status, 422, path)
+  for (const [path, body] of [['api/edit', 'x'], ['api/edit', '{}'], ['api/set', '[1]']]) assert.equal((await post(path, body)).status, 422, path)
+  // No such layer, or not any more.
+  for (const path of ['tile/9/0/0/0', 'tile/0/0/0/0']) assert.equal((await ask(`api/${path}?${at}`)).status, 410, path)
+  assert.equal((await post('api/contrast/7', '')).status, 410)
 })
 
 /** Compares a screenshot of the canvas with a picture from `vein look`. */
@@ -498,6 +503,28 @@ await check('a page that lost its connection catches up', ['ramp.tif'], async (p
   await server.vein('set', '--0', '0')
   await settled(page)
   assert.equal(await page.textContent('.axis output'), '0 / 4')
+})
+
+await check('a layer removed while its pixels are on the way', ['ramp.tif', 'ramp.tif'], async (page, server) => {
+  await settled(page)
+  let free
+  const removed = new Promise((done) => (free = done))
+  await page.route('**/api/tile/**', async (route) => {
+    await removed
+    await route.continue()
+  })
+  const asked = page.waitForRequest('**/api/tile/**')
+  await page.reload()
+  await asked
+  const { origin, searchParams } = new URL(server.url)
+  const headers = { Authorization: `Bearer ${searchParams.get('token')}` }
+  const edit = { client: 'somebody else', edits: [{ Remove: { layer: 1 } }] }
+  assert.equal((await fetch(`${origin}/api/edit`, { method: 'POST', headers, body: JSON.stringify(edit) })).status, 204)
+  const refused = page.waitForResponse((answer) => answer.status() === 410)
+  free()
+  await refused
+  await settled(page)
+  assert.equal(await page.textContent('#trouble'), '')
 })
 
 await check('a crashed viewer starts over where it was', ['ramp.tif'], async (page) => {
