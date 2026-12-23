@@ -581,6 +581,18 @@ priv fn undo_predictor(p: Page, mut b: Vec<u8>) {
     let n = p.block_w * block_samples(p)
     let step = block_samples(p)
     let item = p.sample.size()
+    if item == 2 && step == 1 {
+        // The common case, without a decision per pixel.
+        for y in 0..p.block_h {
+            let row = y * n * 2
+            let sum: u16 = 0
+            for x in 0..n {
+                sum += std.bytes.load_u16_le(b, row + x * 2)
+                b.put_u16_le(row + x * 2, sum)
+            }
+        }
+        return
+    }
     for y in 0..p.block_h {
         let row = y * n * item
         for x in step..n {

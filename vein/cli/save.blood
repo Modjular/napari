@@ -6,7 +6,7 @@ namespace vein
 priv const BAND: u64 = 512
 
 /// Part `n` of the file for a layer.
-pub fn Session.part(s: Session, layer: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+pub fn Session.part(s: Session, layer: u64, n: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let scene = s.now().scene
     let l = scene.layers[scene.find(layer) ?? fail bad("no such layer")]
     if l.marks is .Some(m) {

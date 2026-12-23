@@ -1,8 +1,13 @@
 /// Lower resolutions of planes that have none, and the range of their values.
 namespace vein
 
-/// Writes the 2 by 2 block means of `src` into `dst` from pixel `to` on, in rows of `width`.
-pub fn halve(src: [u8], h: u64, w: u64, comps: u64, kind: vein.core.Dtype, mut dst: Vec<u8>, to: u64, width: u64) {
+/// Writes `src` at half its size into `dst` from pixel `to` on, in rows of `width`: the means of 2 by
+/// 2 pixels, or every second one when `picked`.
+pub fn shrink(src: [u8], h: u64, w: u64, comps: u64, kind: vein.core.Dtype, picked: bool, mut dst: Vec<u8>, to: u64, width: u64) {
+    if picked { pick(src, h, w, kind.size(), mut dst, to, width) } else { halve(src, h, w, comps, kind, mut dst, to, width) }
+}
+
+priv fn halve(src: [u8], h: u64, w: u64, comps: u64, kind: vein.core.Dtype, mut dst: Vec<u8>, to: u64, width: u64) {
     if kind == .U16 && comps == 1 && h % 2 == 0 && w % 2 == 0 {
         halve16(src, h, w, mut dst, to, width)
         return
@@ -34,7 +39,7 @@ pub fn halve(src: [u8], h: u64, w: u64, comps: u64, kind: vein.core.Dtype, mut d
 }
 
 /// Writes every second pixel of every second row, `item` bytes each.
-pub fn pick(src: [u8], h: u64, w: u64, item: u64, mut dst: Vec<u8>, to: u64, width: u64) {
+priv fn pick(src: [u8], h: u64, w: u64, item: u64, mut dst: Vec<u8>, to: u64, width: u64) {
     for y in 0..(h + 1) / 2 {
         for x in 0..(w + 1) / 2 {
             for k in 0..item { dst[(to + y * width + x) * item + k] = src[(y * 2 * w + x * 2) * item + k] }
@@ -88,6 +93,19 @@ pub fn int_at(b: [u8], i: u64, kind: vein.core.Dtype) -> i64 {
 @inline
 pub fn value_at(b: [u8], i: u64, kind: vein.core.Dtype) -> f64 {
     if kind == .F32 { std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)).to_f64() } else { int_at(b, i, kind).to_f64() }
+}
+
+/// The lowest and highest finite value; the other way around when there is none.
+pub fn range_of(bytes: [u8], kind: vein.core.Dtype) -> (f64, f64) {
+    let (lo, hi) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for i in 0..bytes.len() / kind.size() {
+        let v = value_at(bytes, i, kind)
+        if v.is_finite() {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    (lo, hi)
 }
 
 /// A usable interval: constant data gets napari's 0 to 1 around it.

@@ -3,7 +3,7 @@ namespace vein
 
 /// Voxels loaded per layer to show something soon, and to show it well.
 priv const DRAFT: u64 = 1 << 22
-priv const FINE: u64 = 1 << 26
+priv const FINE: u64 = 1 << 27
 /// Voxels loaded for all layers together: 512 MB.
 priv const BUDGET: u64 = 1 << 28
 
@@ -158,26 +158,23 @@ priv fn Session.load(s: Session, want: Want) -> Volume needs { http.SseHub, std.
     let k = flat[level]
     let shape: [u64; 3] = [(count + many - 1) / many, k.h, k.w]
     let kind = if subject.labels { vein.core.Dtype.U32 } else { raster.dtype }
-    let reader = Reader { s, layer: l.id, cut, depth, level, count, deep, kind }
+    let reader = Reader { s, layer: l.id, cut, depth, level, count, deep, kind, labels: subject.labels }
     let (low, step): (f64, f64) = if subject.labels { (0.0, 1.0) } else { reader.scale(k)? }
-    let slab = Vec.filled<u32>(k.h * k.w, 0)
-    let cells = Vec<u16>.with_capacity(shape[0] * k.h * k.w)
-    for z in 0..shape[0] {
-        let last = std.num.min((z + 1) * many, count)
-        for i in 0..slab.len() { slab[i] = 0 }
-        // Labels are picked, everything else averaged.
-        let used = if subject.labels { 1 } else { last - z * many }
-        for i in z * many..z * many + used { reader.add(i, k, low, step, mut slab)? }
-        for i in 0..slab.len() { cells.push((slab[i] / used.to_u32()).to_u16()) }
-    }
+    let cells = Vec.filled<u16>(shape[0] * k.h * k.w, 0)
+    let fault = Mutex.new(Option<Bad>.None)
+    std.tasks.par_for_chunks_mut(mut cells.view_of_mut(), k.h * k.w, |z: u64, mut plane: [u16]| -> () {
+        let done = try { reader.plane(z, many, k, low, step, mut plane)? }
+        if done is .Err(e) { note(fault, e) }
+    })
+    if Mutex.into_inner(move fault) is .Some(e) { fail e.clone() }
     let per = deep.to_f64() / count.to_f64() * many.to_f64()
     Volume.new(move subject, room, level == 0 && many == 1, low, step, Grid.new(shape, [per, k.fy, k.fx], move cells))
 }
 
 /// Reads the slices of one volume.
-priv struct Reader { s: view Session, layer: u64, cut: view vein.core.Cut, depth: Option<u64>, level: u64, count: u64, deep: u64, kind: vein.core.Dtype }
+priv struct Reader { s: view Session, layer: u64, cut: view vein.core.Cut, depth: Option<u64>, level: u64, count: u64, deep: u64, kind: vein.core.Dtype, labels: bool }
 
-priv fn Reader.tile(r: Reader, z: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+priv fn Reader.tile(r: Reader, z: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let at = r.cut.at.clone()
     // The middle of the full resolution slices that slice `z` of this level stands for.
     if r.depth is .Some(k) { at[k] = std.num.min((z * 2 + 1) * r.deep / (r.count * 2), r.deep - 1) }
@@ -186,30 +183,52 @@ priv fn Reader.tile(r: Reader, z: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.
 
 /// The value of cell 0 and from one cell to the next: exact for up to 16 bits, else the range of
 /// the volume in 65535 steps.
-priv fn Reader.scale(r: Reader, k: vein.core.Level) -> (f64, f64) needs { std.sys.Fs } fails { Bad } {
+priv fn Reader.scale(r: Reader, k: vein.core.Level) -> (f64, f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     match r.kind {
         .U8 | .U16 => return (0.0, 1.0),
         .I8 => return (-128.0, 1.0),
         .I16 => return (-32768.0, 1.0),
         _ => {},
     }
-    let lo = std.f64.INFINITY
-    let hi = std.f64.NEG_INFINITY
-    for z in 0..r.count { for ty in 0..(k.h + vein.core.TILE - 1) / vein.core.TILE { for tx in 0..(k.w + vein.core.TILE - 1) / vein.core.TILE {
-        let bytes = r.tile(z, ty, tx)?
-        for i in 0..bytes.len() / r.kind.size() {
-            let v = value_at(bytes, i, r.kind)
-            if v.is_finite() {
-                lo = std.num.min(lo, v)
-                hi = std.num.max(hi, v)
-            }
+    let slices: Vec<u64> = []
+    for z in 0..r.count { slices.push(z) }
+    let ranges: Vec<Result<(f64, f64), Bad>> = std.tasks.par_map_dynamic(slices, 1) { z => try { r.range(z, k)? } }
+    let (lo, hi) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for one in ranges {
+        match one {
+            .Ok { value: (a, b) } => {
+                lo = std.num.min(lo, a)
+                hi = std.num.max(hi, b)
+            },
+            .Err { error } => fail error.clone(),
         }
-    } } }
+    }
     if lo < hi { (lo, (hi - lo) / 65535.0) } else { (if lo.is_finite() { lo } else { 0.0 }, 1.0) }
 }
 
+/// The lowest and highest finite value of slice `z`; the other way around when it has none.
+priv fn Reader.range(r: Reader, z: u64, k: vein.core.Level) -> (f64, f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let (lo, hi) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for ty in 0..(k.h + vein.core.TILE - 1) / vein.core.TILE { for tx in 0..(k.w + vein.core.TILE - 1) / vein.core.TILE {
+        let (a, b) = range_of(r.tile(z, ty, tx)?, r.kind)
+        lo = std.num.min(lo, a)
+        hi = std.num.max(hi, b)
+    } }
+    (lo, hi)
+}
+
+priv fn note(fault: Mutex<Option<Bad>>, e: Bad) { fault.with({ mut f => f = .Some(e.clone()) }) }
+
+/// Writes layer `z` of the volume: `many` slices averaged, or one of them for labels.
+priv fn Reader.plane(r: Reader, z: u64, many: u64, k: vein.core.Level, low: f64, step: f64, mut to: [u16]) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let slab = Vec.filled<u32>(k.h * k.w, 0)
+    let used = if r.labels { 1 } else { std.num.min((z + 1) * many, r.count) - z * many }
+    for i in z * many..z * many + used { r.add(i, k, low, step, mut slab)? }
+    for i in 0..slab.len() { to[i] = (slab[i] / used.to_u32()).to_u16() }
+}
+
 /// Adds slice `z` to `slab` as cells.
-priv fn Reader.add(r: Reader, z: u64, k: vein.core.Level, low: f64, step: f64, mut slab: Vec<u32>) needs { std.sys.Fs } fails { Bad } {
+priv fn Reader.add(r: Reader, z: u64, k: vein.core.Level, low: f64, step: f64, mut slab: Vec<u32>) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let side = vein.core.TILE
     for ty in 0..(k.h + side - 1) / side { for tx in 0..(k.w + side - 1) / side {
         let bytes = r.tile(z, ty, tx)?
@@ -219,10 +238,10 @@ priv fn Reader.add(r: Reader, z: u64, k: vein.core.Level, low: f64, step: f64, m
             match r.kind {
                 .U8 => for x in 0..w { slab[to + x] = slab[to + x] + bytes[y * w + x].to_u32() },
                 .U16 => for x in 0..w { slab[to + x] = slab[to + x] + std.bytes.load_u16_le(bytes, (y * w + x) * 2).to_u32() },
-                .U32 => for x in 0..w {
+                .U32 if r.labels => for x in 0..w {
                     let n = std.bytes.load_u32_le(bytes, (y * w + x) * 4)
                     // A label is the number of its color.
-                    if step == 1.0 && low == 0.0 { if n > 0 { slab[to + x] = (n - 1) % 255 + 1 } } else { slab[to + x] = slab[to + x] + cell_of(n.to_f64(), low, step) }
+                    if n > 0 { slab[to + x] = (n - 1) % 255 + 1 }
                 },
                 _ => for x in 0..w { slab[to + x] = slab[to + x] + cell_of(value_at(bytes, y * w + x, r.kind), low, step) },
             }
