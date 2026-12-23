@@ -29,8 +29,17 @@ With [Blood 0.0.19](https://github.com/anomalyco/blood) and its C compiler (clan
 ./build.sh native
 ```
 
-This gives `build/vein`, a single file you can copy to any similar machine. `./build.sh` without
-`native` also rebuilds the page from `web/` and `core/`, which needs clang and wasm-ld 19 or newer
+This gives `build/vein`, a single file for this machine and others whose glibc is as new. To run it on
+older Linux systems too, build it on x86-64 Linux with
+
+```bash
+./build.sh portable
+```
+
+which links with the glibc of Ubuntu 20.04, downloaded into `build/`. The result needs glibc 2.25 or
+newer and, like every x86-64 build, a CPU with AVX2.
+
+`./build.sh` without an argument also rebuilds the page from `web/` and `core/`, which needs clang and wasm-ld 19 or newer
 and Python 3.
 
 ## Use
