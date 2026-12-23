@@ -47,7 +47,7 @@ function render(now) {
 async function load(l) {
   let ok = false
   try {
-    gpu.store(l, await bytes(`/api/tile/${l.layer}/${l.level}/${l.ty}/${l.tx}?c=${l.row},${l.col}&i=${l.index}&v=${session}.${l.version}`))
+    gpu.store(l, await bytes(`/api/tile/${l.layer}/${l.level}/${l.ty}/${l.tx}?c=${l.row},${l.col}&i=${l.index}&as=${l.labels ? 'labels' : 'image'}&v=${session}.${l.version}`))
     ok = true
   } catch (error) {
     trouble(error.message)

@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -44,12 +44,14 @@ async function check(name, args, body, options = {}) {
   if (!name.includes(only)) return
   const server = await serve(...args.map((a) => (a.startsWith('--') || /^-?\d+$/.test(a) ? a : `${folder}/${a}`)))
   const context = await browser.newContext({ viewport: { width: 1064, height: 700 }, ...options })
-  const page = await context.newPage()
   const errors = []
-  page.on('pageerror', (e) => errors.push(e.message))
-  page.on('console', (m) => {
-    if (m.type() === 'error' || /INVALID|error/i.test(m.text())) errors.push(m.text())
+  context.on('page', (p) => {
+    p.on('pageerror', (e) => errors.push(e.message))
+    p.on('console', (m) => {
+      if (m.type() === 'error' || /INVALID|error/i.test(m.text())) errors.push(m.text())
+    })
   })
+  const page = await context.newPage()
   try {
     await page.goto(server.url)
     await body(page, server)
@@ -253,7 +255,11 @@ async function compare(page, server, name) {
     const gaps = a.map((x, i) => Math.abs(x - b[i]))
     return [gaps.reduce((x, y) => Math.max(x, y)), gaps.filter((x) => x > 1).length / gaps.length]
   }, [mine.toString('base64'), readFileSync(path).toString('base64')])
-  assert.ok(off < 0.001, `${name}: ${(off * 100).toFixed(2)}% of the picture differs, by up to ${worst}`)
+  if (off >= 0.001) {
+    const theirs = path.replace('.png', ', browser.png')
+    writeFileSync(theirs, mine)
+    assert.fail(`${name}: ${(off * 100).toFixed(2)}% of the picture differs, by up to ${worst}\n${path}\n${theirs}\n${words}`)
+  }
   return words
 }
 
@@ -493,6 +499,114 @@ await check('a page that lost its connection catches up', ['ramp.tif'], async (p
   await settled(page)
   assert.equal(await page.textContent('.axis output'), '0 / 4')
 })
+
+await check('a crashed viewer starts over where it was', ['ramp.tif'], async (page) => {
+  await page.addInitScript(() => {
+    const real = WebAssembly.instantiateStreaming
+    WebAssembly.instantiateStreaming = async (...given) => {
+      const { exports } = (await real(...given)).instance
+      const frame = (...values) => {
+        if (window.broken) throw new WebAssembly.RuntimeError('unreachable')
+        return exports.vein_frame(...values)
+      }
+      return { instance: { exports: { ...exports, vein_frame: frame } } }
+    }
+  })
+  await page.reload()
+  await settled(page)
+  await set(page, '#colormap', 'magma')
+  await settled(page)
+  // Without the listeners of `check`, for which an error is a failure.
+  page.removeAllListeners('pageerror')
+  const again = page.waitForEvent('load')
+  await page.evaluate(() => (window.broken = true))
+  await page.keyboard.press('ArrowRight')
+  await again
+  await settled(page)
+  assert.equal(await page.inputValue('#colormap'), 'magma')
+  await page.keyboard.press('ArrowRight')
+  await settled(page)
+  assert.match(await page.textContent('.axis output'), /[34] \/ 4/)
+})
+
+/** What one of two people or an agent might do next. `any` picks from a list, `upto` a number. */
+async function act(any, upto, page, server) {
+  const box = await page.locator('#view').boundingBox()
+  const at = () => [box.x + upto(box.width), box.y + upto(box.height)]
+  const move = async (steps) => {
+    await page.mouse.move(...at())
+    await page.mouse.down()
+    for (let i = 0; i < steps; i++) await page.mouse.move(...at(), { steps: 3 })
+    await page.mouse.up()
+  }
+  const slide = async (selector) => {
+    const e = page.locator(selector)
+    if (await e.isVisible()) await e.evaluate((x, part) => {
+      x.value = Number(x.min) + part * (Number(x.max || 300) - Number(x.min))
+      x.dispatchEvent(new Event('input'))
+      x.dispatchEvent(new Event('change'))
+    }, upto(1))
+  }
+  const choose = async (selector) => {
+    const e = page.locator(selector)
+    if (await e.isVisible()) await e.selectOption({ index: Math.floor(upto(await e.locator('option').count())) }, { timeout: 2000 }).catch(() => {})
+  }
+  const press = async (selector) => {
+    const all = await page.locator(selector).filter({ visible: true }).all()
+    if (all.length) await any(all).click({ timeout: 2000 }).catch(() => {})
+  }
+  const words = () => any([
+    ['--zoom', any(['fit', '50', '130', '400'])], ['--center', `${upto(600)},${upto(800)}`], ['--view', any(['y,x', '0,x', 'y,0'])],
+    ['--contrast', `${upto(2000)},${2000 + upto(3000)}`], ['--opacity', upto(1).toFixed(2)], ['--colormap', any(['magma', 'gray', '#40ff40'])],
+    ['--blending', any(['additive', 'opaque', 'minimum', 'translucent'])], ['--3d', any(['on', 'off', 'off'])], ['--angles', `${upto(90)},${upto(90)},0`],
+  ])
+  return any([
+    () => page.mouse.move(...at()).then(() => page.mouse.wheel(0, any([-300, -120, 120, 240]))),
+    () => move(2),
+    () => move(3),
+    () => press('#tools button').then(() => move(3)),
+    () => press('#tools button').then(() => move(1)),
+    () => press('#layers li'),
+    () => press('#layers li button, #layers li input'),
+    () => press('#home, #roll, #solid, #undo, #auto'),
+    () => press('#new button[data-kind]'),
+    () => slide(any(['#opacity', '#gamma', '#low', '#high', '#size', '#width', '#tail', '#label'])),
+    () => slide('#axes input >> nth=0'),
+    () => choose(any(['#colormap', '#blending', '#interpolation', '#symbol', '#kind', '#rendering'])),
+    () => page.keyboard.press(any(['ArrowRight', 'ArrowLeft', 'v', 'c', '+', '-', 'Enter', 'Escape', 'Control+z', 'Delete', 'Home'])),
+    () => server.vein('set', ...words()).catch(() => {}),
+  ])()
+}
+
+// SEEDS=100-140 looks further: every seed is another half a minute of random actions.
+const [from, to = from] = (process.env.SEEDS ?? '1').split('-').map(Number)
+for (let seed = from; seed <= to; seed++) {
+  await check(`random actions in two browsers, seed ${seed}`, ['ramp.tif', 'labels.tif', 'points.npy', 'shapes.csv'], async (page, server) => {
+    let state = seed * 7919
+    const random = () => {
+      state = (state + 0x6d2b79f5) | 0
+      let t = Math.imul(state ^ (state >>> 15), 1 | state)
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+      return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32
+    }
+    const upto = (n) => random() * n
+    const any = (list) => list[Math.floor(upto(list.length))]
+    const other = await page.context().newPage()
+    await other.goto(server.url)
+    await settled(page)
+    await settled(other)
+    for (let round = 0; round < 5; round++) {
+      for (let i = 0; i < 8; i++) await Promise.all([act(any, upto, page, server), act(any, upto, other, server)])
+      for (const p of [page, other]) {
+        await p.keyboard.press('Escape')
+        await p.mouse.move(2, 2)
+      }
+      for (const p of [page, other, page]) await settled(p)
+      await compare(page, server, `seed ${seed}, round ${round}, first window`)
+      await compare(other, server, `seed ${seed}, round ${round}, second window`)
+    }
+  })
+}
 
 await browser.close()
 process.exit(failures ? 1 : 0)

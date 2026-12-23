@@ -186,7 +186,7 @@ function showControls(l) {
     dotted: l.kind === 'Points',
     timed: l.kind === 'Tracks',
     labeled: l.kind === 'Labels',
-    countable: l.raster?.comps === 1 && l.raster.dtype !== 'F32',
+    countable: l.raster?.source > 0 && l.raster.comps === 1 && l.raster.dtype !== 'F32',
   }
   for (const [name, on] of Object.entries(parts)) for (const part of document.querySelectorAll(`.${name}`)) part.hidden = !on
   rows($('tools'), solid() ? [] : toolsOf(l), (name) => element('button', { textContent: name === 'Pan' ? 'move' : name.toLowerCase(), onclick: () => use(name) }))

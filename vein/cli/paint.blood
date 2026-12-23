@@ -27,7 +27,7 @@ pub fn Session.look(s: Session) -> Picture needs { http.SseHub, std.sys.Fs, std.
     while frame.busy && frame.loads.len() > 0 {
         for want in frame.loads {
             let at = place_of(shelves, want.stage) ?? continue
-            let tile = try { s.tile(want.layer, vein.core.Cut { row: want.row, col: want.col, at: want.index.clone() }, want.level, want.ty, want.tx)? }
+            let tile = try { s.tile(want.layer, want.labels, vein.core.Cut { row: want.row, col: want.col, at: want.index.clone() }, want.level, want.ty, want.tx)? }
             let ok = tile is .Ok(_)
             if move tile is .Ok(t) { shelves[at].tiles[want.slot] = move t.bytes }
             v.loaded(want.id, ok)

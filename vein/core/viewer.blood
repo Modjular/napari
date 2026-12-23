@@ -21,6 +21,8 @@ pub struct Viewer {
     pub tool: Tool,
     /// What the tool is in the middle of.
     pub grip: Grip,
+    /// The layer the tool started on, and the axes that were on screen.
+    pub held: (u64, u64, u64),
     priv stepped: f64,
     /// The last step taken, to load the slice that probably comes next.
     priv heading: (u64, i64),
@@ -53,7 +55,7 @@ pub fn Viewer.new(move scene: Scene) -> Viewer {
     let focus = scene.focus
     Viewer {
         canvas: scene.canvas, replica: Replica.new(move scene), active: false, stages: [], next_stage: 1, shown, loading: .None,
-        since: 0.0, blank: true, flights: [], next_id: 1, time: 0, playing: .None, tool: .Pan, grip: .Free,
+        since: 0.0, blank: true, flights: [], next_id: 1, time: 0, playing: .None, tool: .Pan, grip: .Free, held: (0, 0, 0),
         stepped: 0.0, heading: (focus, 1), changed: true, strokes: [], blots: [], reel: Reel.new(), ranged: Set.new(),
     }
 }
@@ -62,16 +64,21 @@ pub fn Viewer.new(move scene: Scene) -> Viewer {
 pub fn Viewer.make(mut v: Viewer, move e: Edit) {
     v.active = true
     if e is .Paint { layer, stroke } { v.stamp(layer, stroke) }
-    if e.shows(false) { v.reel.expose() }
+    if e.shows() { v.reel.expose() }
     v.replica.make(move e)
+    v.let_go()
     v.changed = true
 }
 
 pub fn Viewer.receive(mut v: Viewer, edits: [Edit], mine: bool) {
+    let camera = v.replica.scene.camera.clone()
     v.replica.receive(edits, mine)
+    v.let_go()
+    // One's own camera is in the pictures already asked for.
+    if !camera.same(v.replica.scene.camera) { v.reel.expose() }
     // In the server's order, one's own again too, so everyone's last stroke is the same.
     for e in edits {
-        if e.shows(mine) { v.reel.expose() }
+        if !(e is .Camera { .. }) && e.shows() { v.reel.expose() }
         match e {
             .Paint { layer, stroke } => v.stamp(layer, stroke),
             .Fill { layer, .. } | .Undo { layer } | .Redo { layer } | .Set { layer, to: .Kind { .. } } => v.expire(layer),
@@ -114,6 +121,7 @@ pub fn Viewer.blot(mut v: Viewer, stage: u64, spot: Spot, slot: u64, stroke: Str
 
 pub fn Viewer.restart(mut v: Viewer, move scene: Scene) {
     v.replica.restart(move scene)
+    v.let_go()
     v.reel.expose()
     // Whatever was painted meanwhile was missed.
     for i in 0..v.stages.len() {

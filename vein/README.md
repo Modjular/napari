@@ -143,4 +143,7 @@ python tests/conformance.py build/vein
 
 The second one needs `numpy tifffile imagecodecs zarr numcodecs pillow` and compares every tile with
 what those libraries wrote. `tests/browser.mjs` checks real pixels in headless Chromium.
+`tests/fuzz.py` opens damaged files and sends random edits, `tests/fuzz.mjs` feeds the browser's half
+random gestures, and `SEEDS=1-20 node tests/browser.mjs build/vein FOLDER random` lets two browsers and an
+agent do random things at once and compares what they see.
 `tests/bench.py` times overviews and 3D frames of large generated images, for one build or against another.

@@ -1,7 +1,7 @@
 namespace vein.core
 
 /// A layer of `side` square pixels, with stored halves down to one tile if asked.
-priv fn square(side: u64, lead: Vec<u64>, stored: bool) -> Layer {
+pub fn square(side: u64, lead: Vec<u64>, stored: bool) -> Layer {
     let names: Vec<str> = []
     for i in 0..lead.len() { names.push("a$i") }
     names.push("y")
@@ -19,7 +19,7 @@ priv fn square(side: u64, lead: Vec<u64>, stored: bool) -> Layer {
     Layer.image("x", names, Raster { source: 1, dtype: .U8, comps: 1, levels })
 }
 
-priv fn stack(layers: [Layer]) -> Scene {
+pub fn stack(layers: [Layer]) -> Scene {
     let s = Scene.new("t")
     for l in layers { let _ = s.add(l.clone()) }
     move s
@@ -341,6 +341,35 @@ test "tools draw, select, move and remove" {
     v.receive(v.frame(9001.0).edits, true)
     let k = v.replica.scene.layers[i].marks.clone() ?? fail std.NotFound {}
     assert k.ids == [2] && k.at.len() == 3
+}
+
+test "a drawing stays on the layer it was started on" {
+    let v = open([square(400, [5], true)])
+    v.act(.New { kind: .Shapes })
+    v.receive(v.frame(1.0).edits, true)
+    v.press(500.0, 500.0, false)
+    v.press(700.0, 500.0, false)
+    assert v.drafting()
+    // Somebody else goes on with a layer of fewer axes.
+    let flat = Layer.marks("Flat", .Shapes, Marks.new(2))
+    flat.names = ["y", "x"]
+    v.receive([.Insert { layer: flat }], false)
+    assert !v.drafting()
+    assert v.sketch(0).strokes.len() == 0
+    v.drag(600.0, 600.0)
+    v.finish()
+    for l in v.replica.scene.layers { if l.marks is .Some(m) { assert m.count() == 0 } }
+}
+
+test "a layer without end is planned like any other" {
+    let v = open([square(400, [5], true)])
+    let raster = Raster { source: 0, dtype: .U32, comps: 1, levels: [[1000000001, 1000000001, 1000000001]] }
+    v.make(.Insert { layer: Layer.labels("Labels", ["t", "y", "x"], raster) })
+    v.receive(v.frame(1.0).edits, true)
+    assert v.frame(2.0).stages.len() == 2
+    // It has no image to go back to.
+    v.make(.Set { layer: 2, to: .Kind { kind: .Image } })
+    assert v.replica.scene.layers[1].kind == .Labels
 }
 
 test "polygons are filled exactly, dents included" {

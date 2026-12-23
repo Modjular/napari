@@ -351,6 +351,8 @@ pub fn Scene.eye(s: Scene, c: Canvas) -> Eye {
     Eye { y: (top + bottom) * 0.5, x: (left + right) * 0.5, zoom }
 }
 
+pub fn Camera.same(a: Camera, b: Camera) -> bool { a.home == b.home && a.center == b.center && a.zoom == b.zoom && a.angles == b.angles }
+
 /// The camera that gives a flat view, keeping the axes on sliders where they are.
 pub fn Scene.camera_at(s: Scene, eye: Eye) -> Camera {
     let camera = s.camera.clone()

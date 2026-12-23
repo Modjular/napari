@@ -1,5 +1,7 @@
 // The viewer model, written in Blood: `core/viewer.blood` behind a few WebAssembly functions.
 
+import { notice } from './link.js'
+
 const ready = WebAssembly.instantiateStreaming(fetch('vein.wasm'), {})
 let blood
 let viewer = 0
@@ -25,8 +27,26 @@ function take(size) {
 
 const takeJson = (size) => (size ? JSON.parse(new TextDecoder().decode(take(size))) : null)
 
+/** Starts over after a crash. The scene is on the server, so a new page shows the same. */
+function crashed(error) {
+  const last = Number(sessionStorage.crashed ?? 0)
+  sessionStorage.crashed = Date.now()
+  if (Date.now() - last > 10000) location.reload()
+  else notice(`vein stopped: ${error.message}. Reload the page to try again.`)
+  throw error
+}
+
+const guard = (call) => (...values) => {
+  try {
+    return call(...values)
+  } catch (error) {
+    return crashed(error)
+  }
+}
+
 export async function open(scene) {
-  blood = (await ready).instance.exports
+  const { exports } = (await ready).instance
+  blood = Object.fromEntries(Object.entries(exports).map(([name, it]) => [name, typeof it === 'function' ? guard(it) : it]))
   blood.__wasm_call_ctors?.()
   viewer = lend(scene, (at, size) => blood.vein_open(at, size))
   if (!viewer) throw new Error('the viewer could not read the scene')

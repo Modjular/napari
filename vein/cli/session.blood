@@ -115,6 +115,11 @@ pub fn Session.fit_contrast(s: Session, layer: u64, slice: bool) needs { http.Ss
 /// change.
 pub struct Pixels { pub bytes: Vec<u8>, pub fixed: bool }
 
+/// Whether a layer is one of labels now.
+pub fn Session.is_labels(s: Session, layer: u64) -> bool {
+    s.live.with({ mut live => if live.scene.find(layer) is .Some(i) { live.scene.layers[i].kind == .Labels } else { false } })
+}
+
 /// What a tile of a layer is made from.
 priv struct Origin { labels: bool, raster: vein.core.Raster }
 
@@ -124,10 +129,13 @@ priv fn origin(scene: vein.core.Scene, layer: u64) -> Origin fails { Bad } {
     Origin { labels: l.kind == .Labels, raster }
 }
 
-/// Reads a tile of a layer cut along two of its own axes.
-pub fn Session.tile(s: Session, layer: u64, cut: vein.core.Cut, level: u64, ty: u64, tx: u64) -> Pixels needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+/// Reads a tile of a layer cut along two of its own axes, as `labels` or numbers. Who asks says
+/// which, because the layer may become the other while the request is on its way.
+pub fn Session.tile(s: Session, layer: u64, labels: bool, cut: vein.core.Cut, level: u64, ty: u64, tx: u64) -> Pixels needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let from = s.live.with({ mut live => try { origin(live.scene, layer)? } })
     let o = from?
+    if labels && (o.raster.comps != 1 || o.raster.dtype == .F32) { fail bad("only images of whole numbers can be labels") }
+    o.labels = labels
     let bytes = s.lib.unpainted(o, cut, level, ty, tx)?
     if !o.labels { return Pixels { bytes, fixed: true } }
     s.live.with({ mut live => cover(live.ink, layer, o, cut, level, ty, tx, mut bytes) })

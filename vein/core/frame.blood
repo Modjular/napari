@@ -79,6 +79,7 @@ pub struct Load {
     pub id: u64,
     pub stage: u64,
     pub layer: u64,
+    pub labels: bool,
     pub version: u64,
     pub slot: u64,
     pub level: u64,
@@ -172,10 +173,10 @@ priv fn Viewer.set_stages(mut v: Viewer) {
 
 /// How many tiles all slices and levels of a layer have, at most about a million.
 priv fn tiles_of(r: Raster, levels: [Level], row: u64, col: u64) -> u64 {
-    let n: u64 = 0
-    for k in levels { n += ((k.h + TILE - 1) / TILE) * ((k.w + TILE - 1) / TILE) }
-    for i in 0..r.levels[0].len() { if i != row && i != col { n = std.num.min(n * r.levels[0][i], 1 << 20) } }
-    n
+    let n: f64 = 0.0
+    for k in levels { n += std.f64.ceil(k.h.to_f64() / TILE.to_f64()) * std.f64.ceil(k.w.to_f64() / TILE.to_f64()) }
+    for i in 0..r.levels[0].len() { if i != row && i != col { n *= r.levels[0][i].to_f64() } }
+    std.num.min(n, 1048576.0).to_u64()
 }
 
 pub fn Viewer.stage_of(v: Viewer, layer: u64) -> Option<u64> {
@@ -409,8 +410,9 @@ priv fn Viewer.request(mut v: Viewer, w: Want, mut loads: Vec<Load>) {
     v.next_id += 1
     let t = v.stages[w.stage]
     v.flights.push(Flight { id, stage: t.id, slot, spot: w.spot })
+    let l = v.replica.scene.layers[n]
     loads.push(Load {
-        id, stage: t.id, layer: t.layer, version: v.replica.scene.layers[n].version, slot, level: w.spot.level, ty: w.spot.ty, tx: w.spot.tx,
+        id, stage: t.id, layer: l.id, labels: l.kind == .Labels, version: l.version, slot, level: w.spot.level, ty: w.spot.ty, tx: w.spot.tx,
         row: t.row, col: t.col, index: w.index.clone(),
     })
 }

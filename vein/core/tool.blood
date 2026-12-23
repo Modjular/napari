@@ -27,6 +27,17 @@ pub fn Viewer.cancel(mut v: Viewer) {
     v.changed = true
 }
 
+/// Drops what the tool is in the middle of if another layer was selected or the view turned, which
+/// anybody can do. It belongs to the layer it was started on.
+pub fn Viewer.let_go(mut v: Viewer) {
+    if !(v.grip is .Free) && v.held != v.hold() { v.cancel() }
+}
+
+priv fn Viewer.hold(v: Viewer) -> (u64, u64, u64) {
+    let (row, col) = v.replica.scene.across()
+    (v.replica.scene.selected, row, col)
+}
+
 /// Adds an empty layer that covers the same axes as the others and measures like the first image.
 pub fn Viewer.start_layer(mut v: Viewer, kind: Kind) {
     let s = v.replica.scene
@@ -87,6 +98,7 @@ priv fn Tool.form(t: Tool) -> Option<Form> {
 }
 
 pub fn Viewer.press(mut v: Viewer, x: f64, y: f64, more: bool) {
+    if v.grip is .Free { v.held = v.hold() }
     if v.sheet_under() is .Some(i) { return v.press_labels(i, x, y) }
     let i = v.board() ?? return
     let here = v.under(i, x, y)
