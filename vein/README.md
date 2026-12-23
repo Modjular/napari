@@ -19,6 +19,9 @@ your own computer. The remote machine needs no display, GPU or Python.
 - The page draws. It fetches 512 pixel tiles, only those on screen and in the resolution on screen,
   and your browser's GPU turns them into the picture, so panning, contrast and colors stay smooth
   over a slow connection.
+- In 3D it is the other way round: the server has the whole volume, draws it on its processor and
+  streams pictures, coarse JPEGs while something moves and a sharp PNG once it rests. A volume that
+  does not fit your graphics card, or your connection, does not have to.
 - The page and the server run the same viewer, written in Blood: compiled to WebAssembly in the
   browser, and natively for `vein look`, which draws the same picture in software.
 - vein listens on 127.0.0.1 unless told otherwise, and everything but the empty page needs the token
@@ -54,6 +57,8 @@ and Python 3.
 vein show cells.tif                    # one image
 vein show raw.zarr mask.tif            # several, stacked as layers
 vein show stack.tif --channel-axis 1   # one colored layer per channel
+vein show cells.tif --labels mask.tif  # integers that name things, each in its own color
+vein show cells.tif spots.csv cell.obj # positions and meshes on top
 vein info cells.ome.zarr               # what is in the file
 ```
 
@@ -66,12 +71,15 @@ vein look                                          # saves a PNG of the window a
 vein set --z 5 --colormap magma                    # moves a slider, recolors the selected layer
 vein set --layer nuclei --contrast auto --zoom 200 # picks a layer first
 vein set --view z,x                                # looks from the side
+vein set --3d on --angles 20,30,0                  # turns the volume
+vein save --layer mask fixed.npy                   # writes what was painted to a new file
 ```
 
 `look` gives what the person sees: same slice, zoom, colors and window size, and the value under their
-pointer. `set` changes their view as well. It takes the sliders by name and `layer`, `view`, `zoom`,
-`center`, `contrast`, `colormap`, `opacity`, `gamma`, `blending`, `interpolation`, `visible` and
-`name`. Without a browser both work the same, on a window of 1024 by 768. With several viewers open
+pointer. `set` changes their view as well. It takes the sliders by name and `layer`, `view`, `3d`,
+`angles`, `rendering`, `zoom`, `center`, `contrast`, `colormap`, `opacity`, `gamma`, `blending`,
+`interpolation`, `visible`, `kind`, `name`, and for marks and labels `size`, `width`, `edge`,
+`filled`, `symbol`, `tail` and `label`. Without a browser both work the same, on a window of 1024 by 768. With several viewers open
 they use the newest; `--session PORT` picks another.
 
 ### In the browser
@@ -79,14 +87,23 @@ they use the newest; `--session PORT` picks another.
 | Action | Mouse | Key |
 | --- | --- | --- |
 | Pan, zoom | drag, wheel or pinch, double click | `+` `-` |
+| See the volume in 3D | 3D button; drag turns, shift and drag moves | |
 | Step through slices | shift and wheel, slider, play button | `←` `→` |
 | Choose the slider the arrows move | | `Alt` `↑` `↓` |
 | Fit contrast to this slice | auto | `C` |
 | Show or hide the layer | eye | `V` |
-| Remove the layer | | `Delete` |
+| Remove the layer, or the marks selected in it | | `Delete` |
+| Finish a path or polygon | double click | `Enter` |
+| Stop using a tool | move | `Escape` |
+| Take back a stroke of the brush, or redo it | undo | `Ctrl` `Z`, with `Shift` |
+| Write a layer to a file | save | |
 | Reorder or rename a layer | drag, or double click its name | |
 | Look along another axis | roll axes | |
 | Fit everything in the window | reset view | `Home` |
+
+Selecting a layer of points, shapes or labels shows its tools: add, select and move, draw, paint,
+erase, fill, pick. Painting never touches the files it came from; `save` and `vein save` write a new
+one.
 
 The status bar shows the value under the pointer. `≈` marks a value from a reduced resolution level.
 
@@ -96,15 +113,23 @@ The status bar shows the value under the pointer. `≈` marks a value from a red
   PackBits, Zstandard and JPEG; both predictors; OME, ImageJ and tifffile axes; pyramids.
 - **zarr**: v2 and v3 folders; Blosc, Zstandard, LZ4, gzip and zlib; sharding; OME-NGFF
   images with their channel colors (tested with 0.4 and 0.5).
+- **npy** arrays.
 - **PNG** (8 and 16 bit), **JPEG**, **GIF**, **BMP**, **WebP**.
+- **Positions**: napari's CSV files for points, shapes, vectors and tracks (`track_id,t,y,x`); npy
+  arrays of points (N × D) and vectors (N × 2 × D).
+- **Meshes**: OBJ and STL.
+
+Labels are saved as npy, positions as CSV and meshes as OBJ, and vein opens all of them again. An
+OME-NGFF image brings its `labels/` along.
 
 Images without a pyramid get one computed as you look. The first overview of a large one reads the
 whole plane, so it takes as long as decoding it.
 
 ## What it leaves out
 
-Only 2D views of image layers. There is no 3D rendering, no other layer type, no HCS plate layout, no zarr filters, zip or remote stores, and nothing is written back. 64-bit data
-is drawn as `float32`.
+Python plugins, HCS plates, and zarr filters, zip files and remote stores. 64-bit data is drawn as
+`float32`. In 3D, color images are not shown and nothing can be drawn or painted, and volumes over
+67 million voxels (less with several layers) are drawn from a lower resolution.
 
 ## Tests
 

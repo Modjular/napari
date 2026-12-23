@@ -2,11 +2,22 @@
 /// shaders. Keep them alike.
 namespace vein
 
-/// A transparent picture with the colors already multiplied by their opacity, and how far away
-/// each pixel is.
-pub struct Film { pub w: u64, pub h: u64, pub ink: Vec<f32>, pub deep: Vec<f32> }
+/// Numbers per pixel of a [[Film]]: a color already multiplied by its opacity, the opacity, and how
+/// far away the pixel is.
+pub const DOT: u64 = 5
 
-pub fn Film.new(w: u64, h: u64) -> Film { Film { w, h, ink: Vec.filled<f32>(w * h * 4, 0.0), deep: Vec.filled<f32>(w * h, std.f32.INFINITY) } }
+/// A transparent picture.
+pub struct Film { pub w: u64, pub h: u64, pub dots: Vec<f32> }
+
+pub fn Film.new(w: u64, h: u64) -> Film {
+    let f = Film { w, h, dots: Vec.filled<f32>(w * h * DOT, 0.0) }
+    for i in 0..w * h { f.dots[i * DOT + 4] = std.f32.INFINITY }
+    move f
+}
+
+/// Makes it transparent again but keeps the depth, so what was drawn before still hides what is
+/// behind it.
+pub fn Film.wipe(mut f: Film) { for i in 0..f.w * f.h { for c in 0u64..4 { f.dots[i * DOT + c] = 0.0 } } }
 
 /// Rows drawn together.
 priv const BAND_ROWS: u64 = 16
@@ -15,22 +26,12 @@ priv const BAND_ROWS: u64 = 16
 /// shaded by how they face the eye.
 pub fn Film.draw(mut f: Film, s: vein.core.Sketch, solid: bool) needs { std.tasks.Tasks } {
     let w = f.w
-    // Color and depth side by side, so that a band is one slice.
-    let both = Vec.filled<f32>(w * f.h * 5, 0.0)
-    for i in 0..w * f.h {
-        for c in 0u64..4 { both[i * 5 + c] = f.ink[i * 4 + c] }
-        both[i * 5 + 4] = f.deep[i]
-    }
-    std.tasks.par_for_chunks_mut(mut both.view_of_mut(), w * 5 * BAND_ROWS, |band: u64, mut part: [f32]| -> () {
+    std.tasks.par_for_chunks_mut(mut f.dots.view_of_mut(), w * DOT * BAND_ROWS, |band: u64, mut part: [f32]| -> () {
         let top = band * BAND_ROWS
-        let rows = part.len() / 5 / w
+        let rows = part.len() / DOT / w
         for t in 0..s.corners.len() / vein.core.CORNER / 3 { triangle(s.corners, t * 3 * vein.core.CORNER, solid, top, rows, w, mut part) }
         for t in 0..s.strokes.len() / vein.core.STROKE { stroke(s.strokes, t * vein.core.STROKE, solid, top, rows, w, mut part) }
     })
-    for i in 0..w * f.h {
-        for c in 0u64..4 { f.ink[i * 4 + c] = both[i * 5 + c] }
-        f.deep[i] = both[i * 5 + 4]
-    }
 }
 
 priv fn float(raw: [u8], at: u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(raw, at)).to_f64() }
@@ -87,7 +88,7 @@ priv fn stroke(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64, m
             for c in 0u64..3 {
                 color[c] = (raw[from + 36 + c].to_f64() * inside * inner + raw[from + 40 + c].to_f64() * (1.0 - inner)) / 255.0 * covered
             }
-            over(mut part, ((y - top) * w + x) * 5, color, az + (bz - az) * t, solid)
+            over(mut part, ((y - top) * w + x) * DOT, color, az + (bz - az) * t, solid)
         }
     }
 }
@@ -134,7 +135,7 @@ priv fn triangle(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64,
             let a = 1.0 - b - c
             let color: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
             for k in 0u64..3 { color[k] = (raw[from + 12 + k].to_f64() * a + raw[from + 28 + k].to_f64() * b + raw[from + 44 + k].to_f64() * c) / 255.0 * shade }
-            over(mut part, ((row - top) * w + col) * 5, color, a * z[0] + b * z[1] + c * z[2], solid)
+            over(mut part, ((row - top) * w + col) * DOT, color, a * z[0] + b * z[1] + c * z[2], solid)
         }
     }
 }
@@ -142,10 +143,10 @@ priv fn triangle(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64,
 /// Puts a film over a picture of RGBA bytes.
 pub fn Film.lay(f: Film, opacity: f64, blending: str, mut out: Vec<u8>) {
     for i in 0..f.w * f.h {
-        let a = f.ink[i * 4 + 3].to_f64()
+        let a = f.dots[i * DOT + 3].to_f64()
         if a == 0.0 { continue }
         for c in 0u64..3 {
-            let new = f.ink[i * 4 + c].to_f64()
+            let new = f.dots[i * DOT + c].to_f64()
             let old = out[i * 4 + c].to_f64() / 255.0
             let mixed = match blending {
                 "additive" => old + new * opacity,

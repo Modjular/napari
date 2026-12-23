@@ -1,0 +1,92 @@
+/// The 3D view. A window only turns the camera; the pictures come from the server, which has the
+/// whole volume: coarse ones while something moves, then a sharp one.
+namespace vein.core
+
+/// A picture to ask the server for.
+@derive(std.Json)
+pub struct Shot { pub id: u64, pub canvas: Canvas, pub camera: Camera, pub coarse: bool }
+
+/// Where a window is in getting the pictures it wants.
+pub struct Reel {
+    priv next: u64,
+    /// Asked for and not here yet.
+    priv away: u64,
+    /// The picture on the screen is not of what the window shows now.
+    priv stale: bool,
+    /// The last one asked for was coarse.
+    priv rough: bool,
+    priv moved: f64,
+}
+
+/// Two pictures under way keep a slow connection busy without falling behind the pointer.
+priv const AHEAD: u64 = 2
+/// A sharp picture is worth it once nothing moved for this long.
+priv const REST_MS: f64 = 120.0
+
+pub fn Reel.new() -> Reel { Reel { next: 1, away: 0, stale: true, rough: false, moved: 0.0 } }
+
+/// The scene looks different now.
+pub fn Reel.expose(mut r: Reel) { r.stale = true }
+
+/// Whether the window waits for something, or will ask again.
+pub fn Reel.busy(r: Reel) -> bool { r.away > 0 || r.stale || r.rough }
+
+/// The next picture to ask for, if it is time.
+pub fn Reel.next_shot(mut r: Reel, now: f64, canvas: Canvas, camera: Camera) -> Option<Shot> {
+    if r.stale {
+        r.moved = now
+        if r.away >= AHEAD { return .None }
+        r.stale = false
+        r.rough = true
+    } else if r.rough && r.away == 0 && now - r.moved >= REST_MS { r.rough = false } else { return .None }
+    r.away += 1
+    r.next += 1
+    .Some(Shot { id: r.next - 1, canvas, camera: camera.clone(), coarse: r.rough })
+}
+
+/// A picture arrived, or never will.
+pub fn Reel.landed(mut r: Reel) { if r.away > 0 { r.away -= 1 } }
+
+/// Whether an edit changes what a 3D picture shows. A window's own camera is in its request
+/// already.
+pub fn Edit.shows(e: Edit, mine: bool) -> bool {
+    match e {
+        .Pointer { .. } | .Canvas { .. } | .Focus { .. } | .Select { .. } | .Choose { .. } => false,
+        .Camera { .. } => !mine,
+        _ => true,
+    }
+}
+
+// ── Turning ─────────────────────────────────────────────────────────────────────────────────
+
+/// Turns everything as if the pointer had hold of the front of a ball that fills the window.
+pub fn Viewer.orbit(mut v: Viewer, dx: f64, dy: f64) {
+    if !(dx.is_finite() && dy.is_finite()) || !v.replica.scene.solid { return }
+    let per = 180.0 / (std.num.min(v.canvas.wide, v.canvas.high) / v.canvas.ratio)
+    // The front goes down with rows and right with columns.
+    let turn = times(rotation([-dy * per, -dx * per, 0.0]), rotation(v.replica.scene.camera.angles))
+    let camera = v.replica.scene.camera_at(v.replica.scene.eye(v.canvas))
+    camera.angles = angles_of(turn).to_vec()
+    v.make(.Camera { camera })
+}
+
+/// The angles whose [[rotation]] is `t`.
+pub fn angles_of(t: [f64; 9]) -> [f64; 3] {
+    let k = 57.29577951308232
+    let b = std.f64.asin(std.num.clamp(-t[2], -1.0, 1.0)) * k
+    // Looking exactly along an axis, two of the turns are the same one.
+    if std.f64.abs(t[2]) > 0.999999 { return [std.f64.atan2(t[3], t[4]) * k, b, 0.0] }
+    [std.f64.atan2(-t[1], t[0]) * k, b, std.f64.atan2(-t[5], t[8]) * k]
+}
+
+/// Moves the camera so that everything goes `dx` and `dy` CSS pixels across the screen.
+pub fn Viewer.slide_camera(mut v: Viewer, dx: f64, dy: f64) {
+    let s = v.replica.scene
+    let l = s.lens(v.canvas)
+    let (z, y, x) = l.unsee(l.mid_x - dx * v.canvas.ratio, l.mid_y - dy * v.canvas.ratio, 0.0)
+    let camera = s.camera_at(s.eye(v.canvas))
+    camera.center[l.axes[0]] = z
+    camera.center[l.axes[1]] = y
+    camera.center[l.axes[2]] = x
+    v.make(.Camera { camera })
+}

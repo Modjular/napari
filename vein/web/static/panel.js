@@ -14,8 +14,9 @@ const set = (layer, to) => make({ Set: { layer: layer.id, to } })
 const change = (to) => chosen() && set(chosen(), to)
 
 export const toggleSelected = () => chosen() && change({ Visible: { on: !chosen().visible } })
-/** The tool in use; tools without a layer to work on count as `Pan`. */
-export const tool = () => (toolsOf(chosen()).includes(using) ? using : 'Pan')
+export const solid = () => !!scene?.solid
+/** The tool in use. In 3D, and without a layer to work on, that is `Pan`. */
+export const tool = () => (!solid() && toolsOf(chosen()).includes(using) ? using : 'Pan')
 export function use(name) {
   // At once, not with the next frame: a click may follow right away.
   using = name
@@ -152,7 +153,8 @@ export function showPanel(panel) {
     play.innerHTML = playing === row.key ? STOP : PLAY
     play.setAttribute('aria-label', `${playing === row.key ? 'stop' : 'play'} axis ${axis.name}`)
   }
-  $('roll').hidden = scene.axes.length < 3
+  $('roll').hidden = $('solid').hidden = scene.axes.length < 3
+  $('solid').setAttribute('aria-pressed', scene.solid)
   $('controls').hidden = !chosen()
   $('save').disabled = !chosen() || chosen().kind === 'Image'
   $('view').classList.toggle('tool', tool() !== 'Pan')
@@ -176,7 +178,8 @@ function showControls(l) {
   const parts = {
     mono: image,
     colored: hasColors(l) && l.kind !== 'Labels',
-    pixels: image,
+    pixels: image && !scene.solid,
+    solid: image && scene.solid,
     sized: l.kind === 'Points' || l.kind === 'Labels',
     lined: !!l.marks,
     edged: l.kind === 'Points' || l.kind === 'Shapes',
@@ -186,7 +189,7 @@ function showControls(l) {
     countable: l.raster?.comps === 1 && l.raster.dtype !== 'F32',
   }
   for (const [name, on] of Object.entries(parts)) for (const part of document.querySelectorAll(`.${name}`)) part.hidden = !on
-  rows($('tools'), toolsOf(l), (name) => element('button', { textContent: name === 'Pan' ? 'move' : name.toLowerCase(), onclick: () => use(name) }))
+  rows($('tools'), solid() ? [] : toolsOf(l), (name) => element('button', { textContent: name === 'Pan' ? 'move' : name.toLowerCase(), onclick: () => use(name) }))
   for (const button of $('tools').children) button.setAttribute('aria-pressed', button.key === tool())
   const { style } = l
   $('size').max = Math.max(100, style.size)
@@ -203,6 +206,7 @@ function showControls(l) {
   put($('tail'), style.tail)
   $('tail-out').textContent = style.tail
   put($('kind'), l.kind)
+  put($('rendering'), style.rendering)
   if (l.kind === 'Labels') {
     put($('label'), style.label)
     const at = style.label ? ((style.label - 1) % 255 + 1) * 4 : 0
@@ -260,6 +264,8 @@ $('symbol').onchange = () => change({ Symbol: { name: $('symbol').value } })
 $('tail').oninput = () => change({ Tail: { n: $('tail').valueAsNumber } })
 $('label').onchange = () => $('label').valueAsNumber >= 0 && change({ Label: { n: Math.trunc($('label').valueAsNumber) } })
 $('kind').onchange = () => change({ Kind: { kind: $('kind').value } })
+$('rendering').onchange = () => change({ Rendering: { name: $('rendering').value } })
+$('solid').onclick = () => make({ Solid: { on: !scene.solid } })
 $('undo').onclick = () => undo(false)
 for (const button of $('new').querySelectorAll('[data-kind]')) button.onclick = () => tell({ New: { kind: button.dataset.kind } })
 

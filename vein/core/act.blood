@@ -8,6 +8,8 @@ pub enum Act {
     Resize { canvas: Canvas },
     Reset,
     Pan { dx: f64, dy: f64 },
+    /// Turns the 3D view.
+    Orbit { dx: f64, dy: f64 },
     Zoom { x: f64, y: f64, by: f64 },
     Point { x: f64, y: f64 },
     Leave,
@@ -28,6 +30,8 @@ pub enum Act {
     Cancel,
     /// A tile request ended; `ok` when its pixels are on the GPU.
     Loaded { id: u64, ok: bool },
+    /// A 3D picture arrived or failed.
+    Shown,
     /// The server accepted a batch of edits, this viewer's own if `mine`.
     Receive { edits: Vec<Edit>, mine: bool },
     Restart { scene: Scene },
@@ -39,6 +43,7 @@ pub fn Viewer.act(mut v: Viewer, move a: Act) {
         .Resize { canvas } => v.resize(canvas),
         .Reset => v.reset(),
         .Pan { dx, dy } => v.pan(dx, dy),
+        .Orbit { dx, dy } => v.orbit(dx, dy),
         .Zoom { x, y, by } => v.zoom_at(x, y, by),
         .Point { x, y } => v.point(.Some((x, y))),
         .Leave => v.point(.None),
@@ -54,6 +59,7 @@ pub fn Viewer.act(mut v: Viewer, move a: Act) {
         .Finish => v.finish(),
         .Cancel => v.cancel(),
         .Loaded { id, ok } => v.loaded(id, ok),
+        .Shown => v.reel.landed(),
         .Receive { edits, mine } => v.receive(edits, mine),
         .Restart { scene } => v.restart(move scene),
     }

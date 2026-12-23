@@ -1,0 +1,237 @@
+/// The 3D view: loads what it shows and draws one film per layer.
+namespace vein
+
+/// Voxels loaded per layer to show something soon, and to show it well.
+priv const DRAFT: u64 = 1 << 22
+priv const FINE: u64 = 1 << 26
+/// Voxels loaded for all layers together: 512 MB.
+priv const BUDGET: u64 = 1 << 28
+
+pub struct Vault { pub volumes: Vec<Volume> }
+
+/// Draws the scene in 3D as RGBA pixels. `coarse` trades sharpness for speed.
+pub fn Session.solid(s: Session, canvas: vein.core.Canvas, camera: vein.core.Camera, coarse: bool) -> image.Image
+    needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
+    for l in s.now().scene.layers { if l.visible && l.raster is .Some(_) && l.kind == .Image { s.fit_contrast(l.id, false)? } }
+    let scene = s.now().scene
+    scene.apply(.Camera { camera: camera.clone() })
+    let shrink: f64 = if coarse { 2.0 } else { 1.0 }
+    let small = vein.core.Canvas {
+        wide: std.num.max(std.f64.round(canvas.wide / shrink), 1.0), high: std.num.max(std.f64.round(canvas.high / shrink), 1.0), ratio: canvas.ratio / shrink,
+    }
+    if !(small.wide <= 8192.0 && small.high <= 8192.0) { fail bad("the window is too large") }
+    let (w, h) = (small.wide.to_u64(), small.high.to_u64())
+    let out = Vec.zeroed_u8(w * h * 4)
+    for i in 0..w * h { out[i * 4 + 3] = 255 }
+    if !scene.solid { return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out } }
+    let lens = scene.lens(small)
+    let wants = scene.wants(coarse)
+    // Loading does not hold up other pictures.
+    for want in wants { if !s.vault.with({ mut vault => vault.find(want) is .Some(_) }) {
+        let fresh = s.load(want)?
+        s.vault.with({ mut vault => vault.keep(move fresh, wants) })
+    } }
+    // Drawing does: each picture uses every core.
+    s.vault.with({ mut vault =>
+            let film = Film.new(w, h)
+            let bottom = true
+            for l in scene.layers {
+                if !l.visible { continue }
+                film.wipe()
+                if l.marks is .Some(_) { film.draw(scene.sketch(l, scene.position(), small), true) } else {
+                    for want in wants { if want.subject.layer == l.id && vault.find(want) is .Some(k) { film.show(vault.volumes[k], scene, l, lens, coarse) } }
+                }
+                film.lay(l.opacity, if bottom && l.blending == "minimum" { "opaque" } else { l.blending }, mut out)
+                bottom = false
+            }
+    })
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+}
+
+/// Draws a volume as its layer says.
+priv fn Film.show(mut f: Film, v: Volume, scene: vein.core.Scene, l: vein.core.Layer, lens: vein.core.Lens, coarse: bool) needs { std.tasks.Tasks } {
+    // World units per data pixel; a flat image is one unit thick and lies at depth 0.
+    let size: [f64; 3] = [1.0, 1.0, 1.0]
+    let origin: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3 { if scene.own(l, lens.axes[i], scene.axes.len()) is .Some(k) {
+        size[i] = l.scale[k]
+        origin[i] = l.origin[k]
+    } }
+    // The smallest grid whose voxels are no larger than a pixel.
+    let pick: u64 = 0
+    for i in 0..v.grids.len() {
+        let g = v.grids[i]
+        let widest = std.num.max(g.per[0] * size[0], std.num.max(g.per[1] * size[1], g.per[2] * size[2])) * lens.dense
+        if widest <= (if coarse { 1.5 } else { 1.0 }) { pick = i }
+    }
+    let g = v.grids[pick]
+    let place = Place { size: [1.0, 1.0, 1.0], origin: [0.0, 0.0, 0.0] }
+    for i in 0u64..3 {
+        place.size[i] = 1.0 / (size[i] * g.per[i])
+        // The first voxel stands for data pixels 0 to `per`.
+        place.origin[i] = (0.5 - origin[i] / size[i]) / g.per[i] - 0.5
+    }
+    let limits = l.limits ?? l.range
+    let dye = Dye {
+        search: if v.subject.labels { .Label } else { match l.style.rendering { "iso" => .Skin, "translucent" => .Cloud, _ => .Peak } },
+        lo: (limits.lo - v.low) / v.step, hi: (limits.hi - v.low) / v.step, gamma: l.gamma, colors: l.colors(),
+    }
+    f.trace(g, place, lens, dye, if coarse || dye.search != .Skin { 1.0 } else { 0.5 }, !v.subject.labels && !(coarse && dye.search == .Peak))
+}
+
+// ── Loading ─────────────────────────────────────────────────────────────────────────────────
+
+/// A volume a picture needs, with at most `room` voxels.
+priv struct Want { subject: Subject, cut: vein.core.Cut, depth: Option<u64>, room: u64, coarse: bool }
+
+/// The volumes of all visible layers that have one: not color images, nor layers with nothing at
+/// the sliders' position.
+priv fn vein.core.Scene.wants(s: vein.core.Scene, coarse: bool) -> Vec<Want> {
+    let out: Vec<Want> = []
+    let n = s.axes.len()
+    for l in s.layers {
+        let .Some(raster) = l.raster else { continue }
+        if !l.visible || raster.comps > 1 { continue }
+        let cut = s.cut(l, s.position()) ?? continue
+        let depth = s.own(l, s.order[n - 3], n)
+        if depth is .Some(k) { cut.at[k] = 0 }
+        let subject = Subject { layer: l.id, version: l.version, labels: l.kind == .Labels, axes: [cut.row, cut.col], at: cut.at.clone() }
+        if depth is .Some(k) { subject.axes.push(k) }
+        out.push(Want { subject, cut, depth, room: DRAFT, coarse })
+    }
+    if !coarse {
+        let room = std.num.min(BUDGET / std.num.max(out.len(), 1), FINE)
+        for i in 0..out.len() { out[i].room = room }
+    }
+    move out
+}
+
+/// The place of a volume that will do. For a coarse picture, any size does.
+priv fn Vault.find(v: Vault, want: Want) -> Option<u64> {
+    for i in 0..v.volumes.len() {
+        let x = v.volumes[i]
+        if x.subject == want.subject && (want.coarse || x.whole || x.room >= want.room) { return .Some(i) }
+    }
+    .None
+}
+
+/// Keeps a volume, and as many others as fit; those of the picture being drawn always do.
+priv fn Vault.keep(mut v: Vault, move fresh: Volume, wants: [Want]) {
+    // It replaces what is known of its layer.
+    v.volumes.retain { x => x.subject.layer != fresh.subject.layer }
+    v.volumes.push(move fresh)
+    let total: u64 = 0
+    for x in v.volumes { total += x.room }
+    v.volumes.retain { x =>
+        let needed = false
+        for w in wants { if w.subject == x.subject { needed = true } }
+        let stays = needed || total <= BUDGET
+        if !stays { total -= x.room }
+        stays
+    }
+}
+
+/// Reads a volume at the highest resolution that fits.
+priv fn Session.load(s: Session, want: Want) -> Volume needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let Want { subject, cut, depth, room, .. } = want.clone()
+    let scene = s.now().scene
+    let i = scene.find(subject.layer) ?? fail bad("the layer is gone")
+    let l = scene.layers[i]
+    let .Some(raster) = l.raster else { fail bad("${l.name} has no pixels") }
+    let flat = raster.pyramid(cut.row, cut.col)
+    let deep = if depth is .Some(k) { raster.levels[0][k] } else { 1 }
+    let spacing = if depth is .Some(k) { l.scale[k] } else { 1.0 }
+    let (level, many, count): (u64, u64, u64) = (0, 1, 1)
+    for k in 0..flat.len() {
+        level = k
+        // Stored levels may be smaller along the depth too.
+        let stored = if depth is .Some(axis) { raster.levels[std.num.min(k, raster.levels.len() - 1)][axis] } else { 1 }
+        let per = deep.to_f64() / stored.to_f64()
+        // Slices put together so that voxels are about as deep as they are wide.
+        many = std.num.max(std.f64.floor(flat[k].fy * l.scale[cut.row] / (per * spacing) + 0.25), 1.0).to_u64()
+        while k + 1 == flat.len() && (stored + many - 1) / many * flat[k].h * flat[k].w > room { many += 1 }
+        many = std.num.min(many, stored)
+        count = stored
+        if (stored + many - 1) / many * flat[k].h * flat[k].w <= room { break }
+    }
+    let k = flat[level]
+    let shape: [u64; 3] = [(count + many - 1) / many, k.h, k.w]
+    let kind = if subject.labels { vein.core.Dtype.U32 } else { raster.dtype }
+    let reader = Reader { s, layer: l.id, cut, depth, level, count, deep, kind }
+    let (low, step): (f64, f64) = if subject.labels { (0.0, 1.0) } else { reader.scale(k)? }
+    let slab = Vec.filled<u32>(k.h * k.w, 0)
+    let cells = Vec<u16>.with_capacity(shape[0] * k.h * k.w)
+    for z in 0..shape[0] {
+        let last = std.num.min((z + 1) * many, count)
+        for i in 0..slab.len() { slab[i] = 0 }
+        // Labels are picked, everything else averaged.
+        let used = if subject.labels { 1 } else { last - z * many }
+        for i in z * many..z * many + used { reader.add(i, k, low, step, mut slab)? }
+        for i in 0..slab.len() { cells.push((slab[i] / used.to_u32()).to_u16()) }
+    }
+    let per = deep.to_f64() / count.to_f64() * many.to_f64()
+    Volume.new(move subject, room, level == 0 && many == 1, low, step, Grid.new(shape, [per, k.fy, k.fx], move cells))
+}
+
+/// Reads the slices of one volume.
+priv struct Reader { s: view Session, layer: u64, cut: view vein.core.Cut, depth: Option<u64>, level: u64, count: u64, deep: u64, kind: vein.core.Dtype }
+
+priv fn Reader.tile(r: Reader, z: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    let at = r.cut.at.clone()
+    // The middle of the full resolution slices that slice `z` of this level stands for.
+    if r.depth is .Some(k) { at[k] = std.num.min((z * 2 + 1) * r.deep / (r.count * 2), r.deep - 1) }
+    r.s.tile(r.layer, vein.core.Cut { row: r.cut.row, col: r.cut.col, at }, r.level, ty, tx)?.bytes
+}
+
+/// The value of cell 0 and from one cell to the next: exact for up to 16 bits, else the range of
+/// the volume in 65535 steps.
+priv fn Reader.scale(r: Reader, k: vein.core.Level) -> (f64, f64) needs { std.sys.Fs } fails { Bad } {
+    match r.kind {
+        .U8 | .U16 => return (0.0, 1.0),
+        .I8 => return (-128.0, 1.0),
+        .I16 => return (-32768.0, 1.0),
+        _ => {},
+    }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for z in 0..r.count { for ty in 0..(k.h + vein.core.TILE - 1) / vein.core.TILE { for tx in 0..(k.w + vein.core.TILE - 1) / vein.core.TILE {
+        let bytes = r.tile(z, ty, tx)?
+        for i in 0..bytes.len() / r.kind.size() {
+            let v = value_at(bytes, i, r.kind)
+            if v.is_finite() {
+                lo = std.num.min(lo, v)
+                hi = std.num.max(hi, v)
+            }
+        }
+    } } }
+    if lo < hi { (lo, (hi - lo) / 65535.0) } else { (if lo.is_finite() { lo } else { 0.0 }, 1.0) }
+}
+
+/// Adds slice `z` to `slab` as cells.
+priv fn Reader.add(r: Reader, z: u64, k: vein.core.Level, low: f64, step: f64, mut slab: Vec<u32>) needs { std.sys.Fs } fails { Bad } {
+    let side = vein.core.TILE
+    for ty in 0..(k.h + side - 1) / side { for tx in 0..(k.w + side - 1) / side {
+        let bytes = r.tile(z, ty, tx)?
+        let w = std.num.min(k.w - tx * side, side)
+        for y in 0..bytes.len() / r.kind.size() / w {
+            let to = (ty * side + y) * k.w + tx * side
+            match r.kind {
+                .U8 => for x in 0..w { slab[to + x] = slab[to + x] + bytes[y * w + x].to_u32() },
+                .U16 => for x in 0..w { slab[to + x] = slab[to + x] + std.bytes.load_u16_le(bytes, (y * w + x) * 2).to_u32() },
+                .U32 => for x in 0..w {
+                    let n = std.bytes.load_u32_le(bytes, (y * w + x) * 4)
+                    // A label is the number of its color.
+                    if step == 1.0 && low == 0.0 { if n > 0 { slab[to + x] = (n - 1) % 255 + 1 } } else { slab[to + x] = slab[to + x] + cell_of(n.to_f64(), low, step) }
+                },
+                _ => for x in 0..w { slab[to + x] = slab[to + x] + cell_of(value_at(bytes, y * w + x, r.kind), low, step) },
+            }
+        }
+    } }
+}
+
+/// The cell for a value; what is not a number becomes the lowest.
+priv fn cell_of(v: f64, low: f64, step: f64) -> u32 {
+    let c = (v - low) / step + 0.5
+    if c > 0.0 { std.num.min(c, 65535.0).to_u32() } else { 0 }
+}

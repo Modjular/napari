@@ -12,6 +12,12 @@ priv struct Shelf { stage: u64, sheet: vein.core.Sheet, tiles: Vec<Vec<u8>> }
 pub fn Session.look(s: Session) -> Picture needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     for l in s.now().scene.layers { if l.visible && l.raster is .Some(_) && l.kind == .Image { s.fit_contrast(l.id, false)? } }
     let v = vein.core.Viewer.new(s.now().scene.clone())
+    if v.replica.scene.solid {
+        let c = v.replica.scene.canvas
+        let drawn = s.solid(c, v.replica.scene.camera, false)?
+        let png = image.png_encode(drawn) catch { _ => fail bad("could not write the picture") }
+        return Picture { report: v.report(""), png }
+    }
     let frame = v.frame(0.0)
     let shelves: Vec<Shelf> = []
     for stage in frame.stages {

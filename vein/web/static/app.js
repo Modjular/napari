@@ -4,7 +4,7 @@
 import * as blood from './blood.js'
 import * as gpu from './gpu.js'
 import { $, Refused, bytes, client, follow, notice, post, trouble } from './link.js'
-import { autoContrast, pick, remove, showPanel, showProbe, toggleSelected, tool, undo, use } from './panel.js'
+import { autoContrast, pick, remove, showPanel, showProbe, solid, toggleSelected, tool, undo, use } from './panel.js'
 
 const canvas = $('view')
 let session = ''
@@ -35,6 +35,7 @@ function render(now) {
   const frame = blood.frame(now)
   gpu.draw(frame)
   frame.loads.forEach(load)
+  if (frame.shot) shoot(frame.shot)
   if (frame.edits.length) send('/api/edit', { client, edits: frame.edits })
   frame.ranges.forEach((layer) => send(`/api/contrast/${layer}`))
   showProbe(frame.probe)
@@ -52,6 +53,22 @@ async function load(l) {
     trouble(error.message)
   }
   tell({ Loaded: { id: l.id, ok } })
+}
+
+let newest = 0
+
+/** Has the server draw the 3D view and shows it, unless a later picture was faster. */
+async function shoot(shot) {
+  try {
+    const picture = await createImageBitmap(new Blob([await bytes('/api/shot', { method: 'POST', body: JSON.stringify(shot) })]))
+    if (shot.id > newest) {
+      newest = shot.id
+      gpu.hang(picture)
+    }
+  } catch (error) {
+    trouble(error.message)
+  }
+  tell('Shown')
 }
 
 let last = Promise.resolve()
@@ -93,7 +110,9 @@ canvas.onpointermove = (event) => {
     const before = middle()
     pointers.set(event.pointerId, at)
     const after = middle()
-    tell({ Pan: { dx: after.x - before.x, dy: after.y - before.y } })
+    // In 3D one finger or button turns; two fingers, shift or the middle button move.
+    const turning = solid() && pointers.size === 1 && !event.shiftKey && !(event.buttons & 4)
+    tell({ [turning ? 'Orbit' : 'Pan']: { dx: after.x - before.x, dy: after.y - before.y } })
     if (before.spread > 0 && after.spread > 0) zoom([after.x, after.y], after.spread / before.spread)
   }
   // Paths and polygons follow the pointer between clicks too.

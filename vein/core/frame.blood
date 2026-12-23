@@ -1,0 +1,547 @@
+/// What a window needs for its next frame: the tiles to load, the textures they live in, and what
+/// to draw in which order.
+namespace vein.core
+
+/// Requests in flight at once. Browsers open six connections to one server, and the event stream
+/// and the edits take one each.
+priv const FLIGHTS: u64 = 4
+/// Texture memory all layers share.
+priv const GPU_BYTES: u64 = 384u64 << 20
+priv const MIN_SLOTS: u64 = 24
+/// Every WebGL2 device allows arrays this deep.
+priv const MAX_SLOTS: u64 = 256
+/// How far a level may be magnified before the next finer one is used. The square root of two
+/// picks the closest level.
+priv const MAGNIFY: f64 = 1.42
+/// After this long a slice is shown while it still loads.
+priv const PATIENCE_MS: f64 = 400.0
+priv const PLAY_MS: f64 = 100.0
+
+/// The tiles of one layer in one orientation, and the texture array they live in.
+pub struct Stage {
+    pub id: u64,
+    pub layer: u64,
+    pub row: u64,
+    pub col: u64,
+    pub levels: Vec<Level>,
+    priv dtype: Dtype,
+    priv tiles: Residents,
+    /// Every tile of every slice has a slot, so nothing is ever evicted.
+    priv roomy: bool,
+    priv table: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct Flight { id: u64, stage: u64, slot: u64, spot: Spot }
+
+// ── What a frame tells the page ─────────────────────────────────────────────────────────────
+
+/// One layer to draw.
+@derive(std.Json)
+pub enum Step {
+    Tiles { draw: Draw },
+    /// The [[Sketch]] of a layer, or of the tool's own marks for layer 0. `fresh` when it differs
+    /// from the previous frame's.
+    Marks { layer: u64, fresh: bool, opacity: f64, blending: str },
+}
+
+/// A stage to draw. Positions are in pixels of `level`; the tile corner `base` is
+/// kept apart so 32-bit shader arithmetic stays exact in large images.
+@derive(std.Json)
+pub struct Draw {
+    pub stage: u64,
+    pub layer: u64,
+    pub level: u64,
+    pub base_y: i64,
+    pub base_x: i64,
+    pub off_y: f64,
+    pub off_x: f64,
+    /// Level pixels per device pixel.
+    pub step_y: f64,
+    pub step_x: f64,
+    pub lo: f64,
+    pub hi: f64,
+    pub gamma: f64,
+    pub opacity: f64,
+    pub blending: str,
+    pub linear: bool,
+    /// The values are labels, see [[palette]].
+    pub labels: bool,
+    /// Names the colors, so they are only sent to the GPU when they change.
+    pub colors: str,
+    /// The page table differs from the previous frame's.
+    pub table: bool,
+}
+
+/// A tile to fetch into slot `slot` of the stage's texture array.
+@derive(std.Json)
+pub struct Load {
+    pub id: u64,
+    pub stage: u64,
+    pub layer: u64,
+    pub version: u64,
+    pub slot: u64,
+    pub level: u64,
+    pub ty: u64,
+    pub tx: u64,
+    pub row: u64,
+    pub col: u64,
+    pub index: Vec<u64>,
+}
+
+/// Pixels to set on a tile that is already on the GPU.
+@derive(std.Json)
+pub struct Blot { pub stage: u64, pub slot: u64, pub width: u64, pub value: u64, pub runs: Vec<Run> }
+
+/// The pixel under the pointer: a label, and where its value is stored if it is loaded.
+@derive(std.Json)
+pub struct Probe {
+    pub label: str,
+    pub stage: u64,
+    pub slot: Option<u64>,
+    pub y: u64,
+    pub x: u64,
+    pub w: u64,
+    /// The value is an average of several pixels.
+    pub mean: bool,
+    /// The value itself, where it is no pixel.
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct Frame {
+    /// Edits to send to the server.
+    pub edits: Vec<Edit>,
+    /// The stages in use. The textures of others can go.
+    pub stages: Vec<u64>,
+    /// Bottom first.
+    pub draws: Vec<Step>,
+    pub loads: Vec<Load>,
+    pub blots: Vec<Blot>,
+    /// In 3D, the picture to ask for instead of tiles.
+    pub shot: Option<Shot>,
+    /// The view is 3D: the last picture is all there is to draw.
+    pub solid: bool,
+    /// Layers whose contrast limits the server should find.
+    pub ranges: Vec<u64>,
+    pub probe: Option<Probe>,
+    /// Tiles of the current view are still missing.
+    pub busy: bool,
+    /// Another frame is needed even if nothing happens.
+    pub again: bool,
+    /// [[Viewer.panel]] would return something new.
+    pub changed: bool,
+}
+
+// ── Stages ──────────────────────────────────────────────────────────────────────────────────
+
+/// Gives every layer of pixels a stage that fits the axes on screen.
+priv fn Viewer.set_stages(mut v: Viewer) {
+    let s = v.replica.scene
+    let n = s.axes.len()
+    let (r, c) = s.across()
+    if s.solid {
+        v.stages.clear()
+        return
+    }
+    let count: u64 = 0
+    for l in s.layers { if l.raster is .Some(_) { count += 1 } }
+    v.stages.retain { t =>
+        if s.find(t.layer) is .Some(i) {
+            let l = s.layers[i]
+            t.dtype == l.pixel() && r + l.rank() == n + t.row && c + l.rank() == n + t.col
+        } else { false }
+    }
+    for l in s.layers {
+        let .Some(raster) = l.raster else { continue }
+        if v.stage_of(l.id) is .Some(_) { continue }
+        // A layer without one of the axes on screen is not shown.
+        let row = (r + l.rank()).checked_sub(n) ?? continue
+        let col = (c + l.rank()).checked_sub(n) ?? continue
+        let levels = raster.pyramid(row, col)
+        let all = tiles_of(raster, levels, row, col)
+        let slot = TILE * TILE * raster.comps * l.pixel().size()
+        let slots = std.num.min(std.num.max(GPU_BYTES / count / slot, MIN_SLOTS), std.num.min(all, MAX_SLOTS))
+        v.stages.push(Stage {
+            id: v.next_stage, layer: l.id, row, col, dtype: l.pixel(), tiles: Residents.new(slots), roomy: slots == all,
+            table: Vec.zeroed_u8(TABLE * TABLE * 2 * levels.len()), levels,
+        })
+        v.next_stage += 1
+    }
+}
+
+/// How many tiles all slices and levels of a layer have, at most about a million.
+priv fn tiles_of(r: Raster, levels: [Level], row: u64, col: u64) -> u64 {
+    let n: u64 = 0
+    for k in levels { n += ((k.h + TILE - 1) / TILE) * ((k.w + TILE - 1) / TILE) }
+    for i in 0..r.levels[0].len() { if i != row && i != col { n = std.num.min(n * r.levels[0][i], 1 << 20) } }
+    n
+}
+
+pub fn Viewer.stage_of(v: Viewer, layer: u64) -> Option<u64> {
+    for i in 0..v.stages.len() { if v.stages[i].layer == layer { return .Some(i) } }
+    .None
+}
+
+/// The place of stage `id` in `stages`.
+pub fn Viewer.stage(v: Viewer, id: u64) -> Option<u64> {
+    for i in 0..v.stages.len() { if v.stages[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// What a renderer must know to set up the textures of a stage.
+@derive(std.Json)
+pub struct Sheet { pub dtype: Dtype, pub comps: u64, pub slots: u64, pub levels: Vec<Level> }
+
+pub fn Viewer.sheet(v: Viewer, id: u64) -> Option<Sheet> {
+    let t = v.stages[v.stage(id) ?? return .None]
+    let n = v.replica.scene.find(t.layer) ?? return .None
+    let r = v.replica.scene.layers[n].raster ?? return .None
+    .Some(Sheet { dtype: t.dtype, comps: r.comps, slots: t.tiles.capacity(), levels: t.levels.clone() })
+}
+
+/// The page tables of a stage's levels: little-endian `u16`, 0 for a missing tile, else slot + 1.
+pub fn Stage.page_table(t: Stage) -> [u8] from { t } { t.table.view_of() }
+
+// ── Planning a frame ────────────────────────────────────────────────────────────────────────
+
+/// Tiles of one level that touch the canvas: rows `y0..y1` and columns `x0..x1`.
+@derive(Copy)
+priv struct Span { y0: u64, y1: u64, x0: u64, x1: u64 }
+
+priv fn Span.count(s: Span) -> u64 { (s.y1 - s.y0) * (s.x1 - s.x0) }
+
+/// Where a level lies under the canvas: its first row and column, and level pixels per device
+/// pixel.
+@derive(Copy)
+priv struct Fit { y: f64, x: f64, sy: f64, sx: f64 }
+
+priv fn Viewer.fit(v: Viewer, l: Layer, t: Stage, level: u64) -> Fit {
+    let k = t.levels[level]
+    let eye = v.replica.scene.eye(v.canvas)
+    let (wy, wx) = eye.world(v.canvas, 0.0, 0.0)
+    let per_y = l.scale[t.row] * k.fy
+    let per_x = l.scale[t.col] * k.fx
+    let dense = eye.zoom * v.canvas.ratio
+    Fit {
+        y: (wy - l.origin[t.row] + l.scale[t.row] * 0.5) / per_y, x: (wx - l.origin[t.col] + l.scale[t.col] * 0.5) / per_x,
+        sy: 1.0 / (dense * per_y), sx: 1.0 / (dense * per_x),
+    }
+}
+
+priv fn Viewer.span(v: Viewer, l: Layer, t: Stage, level: u64) -> Span {
+    let f = v.fit(l, t, level)
+    let (y0, y1) = cover(f.y, f.y + v.canvas.high * f.sy, t.levels[level].h)
+    let (x0, x1) = cover(f.x, f.x + v.canvas.wide * f.sx, t.levels[level].w)
+    Span { y0, y1, x0, x1 }
+}
+
+/// The tiles that cover pixels `from..to` of a side `len` long.
+priv fn cover(from: f64, to: f64, len: u64) -> (u64, u64) {
+    if to <= 0.0 || from >= len.to_f64() { return (0, 0) }
+    let a = if from > 0.0 { from.to_u64() } else { 0 }
+    let b = std.num.min(std.f64.ceil(std.num.min(to, len.to_f64())).to_u64(), len)
+    if b <= a { (0, 0) } else { (a / TILE, (b - 1) / TILE + 1) }
+}
+
+/// The level to draw: the closest to one level pixel per device pixel whose tiles fit in half
+/// of the stage's slots, so the slice on screen and the next one can be resident together.
+priv fn Viewer.level_for(v: Viewer, l: Layer, t: Stage) -> u64 {
+    let n = t.levels.len()
+    let level: u64 = 0
+    for k in 0..n {
+        let f = v.fit(l, t, k)
+        // Few level pixels per device pixel means magnified.
+        if 1.0 / std.f64.sqrt(f.sy * f.sx) <= MAGNIFY { level = k }
+    }
+    while level + 1 < n {
+        let s = v.span(l, t, level)
+        if (t.roomy || s.count() * 2 <= t.tiles.capacity()) && s.y1 - s.y0 < TABLE && s.x1 - s.x0 < TABLE { break }
+        level += 1
+    }
+    level
+}
+
+/// A number for one slice of a layer.
+@overflow(wrap)
+priv fn slice_id(shape: [u64], cut: Cut) -> u64 {
+    let id: u64 = 0
+    for i in 0..shape.len() { id = id * shape[i] + cut.at[i] }
+    id
+}
+
+/// A tile that is needed: its stage by position, and how soon.
+priv struct Want { stage: u64, spot: Spot, index: Vec<u64>, rank: u64 }
+
+/// The tiles needed for the current view with the sliders at `at`, most urgent first.
+priv fn Viewer.wants(v: Viewer, at: [u64]) -> Vec<Want> {
+    let out: Vec<Want> = []
+    let s = v.replica.scene
+    for l in s.layers {
+        if !l.visible { continue }
+        let .Some(raster) = l.raster else { continue }
+        let stage = v.stage_of(l.id) ?? continue
+        let cut = s.cut(l, at) ?? continue
+        let t = v.stages[stage]
+        let slice = slice_id(raster.levels[0], cut)
+        let level = v.level_for(l, t)
+        let last = t.levels.len() - 1
+        // A stored overview is cheap and covers for tiles that are still on the way.
+        if level < last && !t.levels[last].derived {
+            let s = v.span(l, t, last)
+            for ty in s.y0..s.y1 {
+                for tx in s.x0..s.x1 { out.push(Want { stage, spot: Spot { slice, level: last, ty, tx }, index: cut.at.clone(), rank: 0 }) }
+            }
+        }
+        let s = v.span(l, t, level)
+        for ty in s.y0..s.y1 {
+            for tx in s.x0..s.x1 {
+                // Twice the distance to the middle keeps this in whole numbers.
+                let dy = (ty * 2 + 1).to_i64() - (s.y0 + s.y1).to_i64()
+                let dx = (tx * 2 + 1).to_i64() - (s.x0 + s.x1).to_i64()
+                out.push(Want { stage, spot: Spot { slice, level, ty, tx }, index: cut.at.clone(), rank: (dy * dy + dx * dx + 1).to_u64() })
+            }
+        }
+    }
+    out.sort_by { a, b => a.rank.cmp(b.rank) }
+    move out
+}
+
+priv fn Viewer.complete(v: Viewer, wants: [Want]) -> bool {
+    for w in wants { if !v.stages[w.stage].tiles.settled(w.spot) { return false } }
+    true
+}
+
+/// Plans one frame at time `now` in milliseconds.
+pub fn Viewer.frame(mut v: Viewer, now: f64) -> Frame {
+    v.time += 1
+    if v.shown.len() != v.replica.scene.axes.len() {
+        v.shown = v.replica.scene.position()
+        v.loading = .None
+        v.blank = true
+    }
+    v.set_stages()
+    let out = Frame { edits: [], stages: [], draws: [], loads: [], blots: std.mem.take(mut v.blots), shot: .None, solid: v.replica.scene.solid, ranges: [], probe: .None, busy: false, again: false, changed: false }
+    if v.playing is .Some(axis) {
+        if axis >= v.replica.scene.axes.len() || v.replica.scene.displays(axis) { v.playing = .None } else {
+            out.again = true
+            if v.loading is .None && now - v.stepped >= PLAY_MS {
+                v.stepped = now
+                v.slide(axis, ((v.replica.scene.axes[axis].at + 1) % v.replica.scene.axes[axis].len).to_f64())
+                v.heading = (axis, 1)
+            }
+        }
+    }
+    for i in 0..v.stages.len() {
+        out.stages.push(v.stages[i].id)
+    }
+    for l in v.replica.scene.layers { if l.raster is .Some(_) && l.kind == .Image && l.limits is .None && v.ranged.insert(l.id) { out.ranges.push(l.id) } }
+    if v.replica.scene.solid {
+        v.shown = v.replica.scene.position()
+        v.loading = .None
+        out.shot = v.reel.next_shot(now, v.canvas, v.replica.scene.camera)
+        out.busy = v.reel.busy()
+        out.again = out.again || out.busy
+        return v.finish_frame(move out)
+    }
+    let before = v.shown.clone()
+    let wants = v.advance(now)
+    if v.loading is .Some(_) { out.again = true }
+    for w in wants { v.stages[w.stage].tiles.touch(w.spot, v.time) }
+    for w in v.wants(v.shown.clone()) { v.stages[w.stage].tiles.touch(w.spot, v.time) }
+    out.busy = !v.complete(wants)
+    for w in wants { v.request(w, mut out.loads) }
+    if !out.busy { v.look_ahead(mut out.loads) }
+    let moved = v.shown != before
+    v.draw(mut out.draws, v.changed || moved)
+    out.probe = v.probe()
+    v.finish_frame(move out)
+}
+
+/// Adds what every frame tells, flat or not.
+priv fn Viewer.finish_frame(mut v: Viewer, move out: Frame) -> Frame {
+    if v.active && v.canvas != v.replica.scene.canvas { v.replica.make(.Canvas { canvas: v.canvas }) }
+    v.active = false
+    out.edits = v.replica.outgoing()
+    out.changed = v.changed
+    v.changed = false
+    move out
+}
+
+/// Moves on to the slice the sliders ask for once the one on its way has arrived, so scrubbing
+/// shows whole slices as fast as they load. Returns what the slice being loaded, or the one on
+/// screen, still needs.
+priv fn Viewer.advance(mut v: Viewer, now: f64) -> Vec<Want> {
+    // At most: finish one slice, start the next, find it resident too.
+    for _ in 0u64..3 {
+        let target = v.loading.clone() ?? {
+            let goal = v.replica.scene.position()
+            if goal == v.shown {
+                let wants = v.wants(v.shown)
+                if v.complete(wants) { v.blank = false }
+                return move wants
+            }
+            v.loading = .Some(goal.clone())
+            v.since = now
+            move goal
+        }
+        let wants = v.wants(target)
+        if !v.complete(wants) {
+            // The first slice has nothing to replace, and a slow one should not look stuck.
+            if v.blank || now - v.since > PATIENCE_MS {
+                v.shown = move target
+                v.loading = .None
+            }
+            return move wants
+        }
+        v.blank = false
+        v.shown = move target
+        v.loading = .None
+    }
+    v.wants(v.shown)
+}
+
+priv fn Viewer.request(mut v: Viewer, w: Want, mut loads: Vec<Load>) {
+    if v.flights.len() >= FLIGHTS || !v.stages[w.stage].tiles.wanted(w.spot) { return }
+    let n = v.replica.scene.find(v.stages[w.stage].layer) ?? return
+    let slot = v.stages[w.stage].tiles.reserve(w.spot, v.time) ?? return
+    let id = v.next_id
+    v.next_id += 1
+    let t = v.stages[w.stage]
+    v.flights.push(Flight { id, stage: t.id, slot, spot: w.spot })
+    loads.push(Load {
+        id, stage: t.id, layer: t.layer, version: v.replica.scene.layers[n].version, slot, level: w.spot.level, ty: w.spot.ty, tx: w.spot.tx,
+        row: t.row, col: t.col, index: w.index.clone(),
+    })
+}
+
+/// Loads the next slice in the direction of the last step while nothing else is needed. One
+/// connection stays free for whatever the person does next.
+priv fn Viewer.look_ahead(mut v: Viewer, mut loads: Vec<Load>) {
+    let (axis, by) = v.heading
+    let at = v.replica.scene.position()
+    if axis >= at.len() || v.replica.scene.displays(axis) { return }
+    for _ in 0u64..2 {
+        let next = at[axis].to_i64() + by
+        if next < 0 || next >= v.replica.scene.axes[axis].len.to_i64() { return }
+        at[axis] = next.to_u64()
+        for w in v.wants(at) {
+            if v.flights.len() + 1 >= FLIGHTS { return }
+            v.request(w, mut loads)
+        }
+    }
+}
+
+/// Ends request `id`: its pixels are on the GPU, or the server refused.
+pub fn Viewer.loaded(mut v: Viewer, id: u64, ok: bool) {
+    for i in 0..v.flights.len() {
+        let f = v.flights[i]
+        if f.id != id { continue }
+        let _ = v.flights.swap_remove(i) ?? f
+        // The stage may be gone since.
+        if v.stage(f.stage) is .Some(at) {
+            v.stages[at].tiles.finish(f.slot, ok)
+            // The server may have read the tile before the last strokes. Painting them again in
+            // order changes nothing else.
+            let layer = v.stages[at].layer
+            for k in 0..v.strokes.len() {
+                if !ok || v.strokes[k].0 != layer { continue }
+                let stroke = v.strokes[k].1.clone()
+                v.blot(at, f.spot, f.slot, stroke)
+            }
+        }
+        return
+    }
+}
+
+priv fn Viewer.draw(mut v: Viewer, mut draws: Vec<Step>, fresh_marks: bool) {
+    for n in 0..v.replica.scene.layers.len() {
+        let l = v.replica.scene.layers[n]
+        if !l.visible { continue }
+        if l.marks is .Some(_) { draws.push(.Marks { layer: l.id, fresh: fresh_marks, opacity: l.opacity, blending: l.blending.clone() }) }
+        let labels = l.kind == .Labels
+        let limits = l.limits ?? if labels { Window { lo: 0.0, hi: 1.0 } } else { continue }
+        let .Some(raster) = l.raster else { continue }
+        let i = v.stage_of(l.id) ?? continue
+        let cut = v.replica.scene.cut(l, v.shown) ?? continue
+        let level = v.level_for(l, v.stages[i])
+        let table = v.map_tiles(l, v.stages[i], slice_id(raster.levels[0], cut), level)
+        let f = v.fit(l, v.stages[i], level)
+        let tile = TILE.to_f64()
+        let base_y = std.f64.floor(f.y / tile) * tile
+        let base_x = std.f64.floor(f.x / tile) * tile
+        let fresh = table != v.stages[i].table
+        draws.push(.Tiles { draw: Draw {
+            stage: v.stages[i].id, layer: l.id, level, base_y: base_y.to_i64(), base_x: base_x.to_i64(), off_y: f.y - base_y,
+            off_x: f.x - base_x, step_y: f.sy, step_x: f.sx, lo: limits.lo, hi: limits.hi, gamma: l.gamma, opacity: l.opacity,
+            blending: l.blending.clone(), linear: l.linear && !labels, labels, colors: if labels { "labels" } else if l.colormap == "custom" { "custom ${l.tint}" } else { l.colormap.clone() },
+            table: fresh,
+        } })
+        if fresh { v.stages[i].table = move table }
+    }
+    if !v.drafting() { return }
+    draws.push(.Marks { layer: 0, fresh: true, opacity: 1.0, blending: "translucent" })
+}
+
+/// The marks of a layer as they are on screen now; layer 0 is what the tool is drawing.
+pub fn Viewer.sketch(v: Viewer, layer: u64) -> Sketch {
+    let s = v.replica.scene
+    if layer == 0 { return v.draft() }
+    let i = s.find(layer) ?? return Sketch { strokes: [], corners: [] }
+    s.sketch(s.layers[i], v.shown, v.canvas)
+}
+
+/// Where the visible tiles of a slice are, for the drawn level and those that stand in for it:
+/// every coarser one and the two finer ones left from before zooming out.
+priv fn Viewer.map_tiles(v: Viewer, l: Layer, t: Stage, slice: u64, level: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(t.table.len())
+    for k in (if level > 2 { level - 2 } else { 0 })..t.levels.len() {
+        let s = v.span(l, t, k)
+        for ty in s.y0..std.num.min(s.y1, s.y0 + TABLE) {
+            for tx in s.x0..std.num.min(s.x1, s.x0 + TABLE) {
+                if t.tiles.ready(Spot { slice, level: k, ty, tx }) is .Some(slot) {
+                    out.put_u16_le(((k * TABLE + ty % TABLE) * TABLE + tx % TABLE) * 2, (slot + 1).to_u16())
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Finds the pixel under the pointer in the selected layer.
+priv fn Viewer.probe(v: Viewer) -> Option<Probe> {
+    if v.replica.scene.solid { return .None }
+    let s = v.replica.scene
+    if s.pointer.len() == 0 { return .None }
+    let l = s.layers[s.find(s.selected) ?? return .None]
+    if l.marks is .Some(_) { return v.probe_marks(l) }
+    let raster = l.raster ?? return .None
+    let t = v.stages[v.stage_of(l.id) ?? return .None]
+    let cut = s.cut(l, v.shown) ?? return .None
+    let skip = s.axes.len() - l.rank()
+    let px = std.f64.round((s.pointer[skip + t.col] - l.origin[t.col]) / l.scale[t.col])
+    let py = std.f64.round((s.pointer[skip + t.row] - l.origin[t.row]) / l.scale[t.row])
+    let place = ""
+    for i in 0..l.rank() {
+        if i > 0 { place.push(", ") }
+        place.push(if i == t.row { "${py.to_i64()}" } else if i == t.col { "${px.to_i64()}" } else { "${cut.at[i]}" })
+    }
+    let found = Probe { label: "${l.name} [$place]", stage: t.id, slot: .None, y: 0, x: 0, w: 0, mean: false, value: "" }
+    if py < 0.0 || px < 0.0 || py > l.last[t.row] || px > l.last[t.col] { return .Some(move found) }
+    let slice = slice_id(raster.levels[0], cut)
+    // The finest loaded level gives the truest value.
+    for k in 0..t.levels.len() {
+        let m = t.levels[k]
+        let ky = std.num.min((py / m.fy).to_u64(), m.h - 1)
+        let kx = std.num.min((px / m.fx).to_u64(), m.w - 1)
+        if t.tiles.ready(Spot { slice, level: k, ty: ky / TILE, tx: kx / TILE }) is .Some(slot) {
+            found.slot = .Some(slot)
+            found.y = ky % TILE
+            found.x = kx % TILE
+            found.w = std.num.min(m.w - kx / TILE * TILE, TILE)
+            found.mean = k > 0 && l.kind != .Labels
+            break
+        }
+    }
+    .Some(move found)
+}

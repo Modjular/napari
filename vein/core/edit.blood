@@ -51,6 +51,7 @@ pub enum Setting {
     Tail { n: u64 },
     Label { n: u64 },
     Kind { kind: Kind },
+    Rendering { name: str },
 }
 
 /// What an edit overwrites: a layer (0 for the scene) and a number for the value.
@@ -96,6 +97,7 @@ priv fn Setting.number(s: Setting) -> u64 {
         .Tail { .. } => 15,
         .Label { .. } => 16,
         .Kind { .. } => 17,
+        .Rendering { .. } => 18,
     }
 }
 
@@ -210,6 +212,7 @@ pub fn Layer.apply(mut l: Layer, to: Setting) {
         .Tail { n } => l.style.tail = n,
         .Label { n } => l.style.label = std.num.min(n, 0xfffffffe),
         .Kind { kind } => l.become(kind),
+        .Rendering { name } => if renderings().contains(name) { l.style.rendering = name.clone() },
     }
 }
 
@@ -218,6 +221,10 @@ pub fn blendings() -> Vec<str> { ["translucent", "additive", "minimum", "opaque"
 
 /// What points can look like.
 pub fn symbols() -> Vec<str> { ["disc", "square", "cross"] }
+
+/// How a volume can be drawn: the brightest value along each ray, a surface halfway between the
+/// contrast limits, or a cloud.
+pub fn renderings() -> Vec<str> { ["mip", "iso", "translucent"] }
 
 /// The 256 colors of a layer.
 pub fn Layer.colors(l: Layer) -> Vec<u8> {

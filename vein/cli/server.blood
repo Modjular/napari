@@ -12,6 +12,7 @@ priv const ROUTE_CONTRAST: u32 = 7
 priv const ROUTE_LOOK: u32 = 8
 priv const ROUTE_TILE: u32 = 9
 priv const ROUTE_SAVE: u32 = 10
+priv const ROUTE_SHOT: u32 = 11
 
 /// Requests that may wait for a worker before the server answers 503.
 priv const QUEUE: u64 = 256
@@ -33,6 +34,7 @@ priv layer Pages: http.Exchange needs { http.SseHub } {
         b.add_with_plan(http.Method.Post, "/api/contrast/{layer}", ROUTE_CONTRAST, work)?
         b.add_with_plan(http.Method.Get, "/api/look", ROUTE_LOOK, work)?
         b.add_with_plan(http.Method.Get, "/api/tile/{layer}/{level}/{ty}/{tx}", ROUTE_TILE, work)?
+        b.add_with_plan(http.Method.Post, "/api/shot", ROUTE_SHOT, work)?
         b.add_with_plan(http.Method.Get, "/api/save/{part}", ROUTE_SAVE, work)?
     }
 
@@ -101,6 +103,12 @@ priv fn answer(s: vein.Session, route: u32, req: http.Request) -> http.Response
         ROUTE_CONTRAST => {
             s.fit_contrast(number(req.param(0))?, query(req, "slice")? is .Some(_))?
             http.Response.status(204)
+        },
+        ROUTE_SHOT => {
+            let shot: vein.core.Shot = body(req)?
+            let drawn = s.solid(shot.canvas, shot.camera, shot.coarse)?
+            let file = try { if shot.coarse { image.jpeg_encode_420(drawn, 75)? } else { image.png_encode(drawn)? } } catch { _ => fail vein.Bad { message: "could not write the picture" } }
+            http.Response.bytes(200, file).with_content_type(if shot.coarse { "image/jpeg" } else { "image/png" })
         },
         ROUTE_SAVE => http.Response.bytes(200, s.part(s.named(query(req, "layer")? ?? "")?, number(req.param(0))?)?),
         _ => {

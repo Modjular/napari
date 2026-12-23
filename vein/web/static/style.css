@@ -74,7 +74,7 @@ input[type='color'] { width: 26px; height: 20px; padding: 0; border: 0; backgrou
 #label-color { width: 16px; height: 16px; border-radius: 2px; flex: none; }
 #tools { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
 #tools:empty { display: none; }
-#tools button[aria-pressed='true'] { background: var(--current); }
+#tools button[aria-pressed='true'], footer button[aria-pressed='true'] { background: var(--current); }
 #new { display: flex; gap: 4px; align-items: center; }
 #new span { color: var(--icon); padding: 0 2px; }
 #new #save { margin-left: auto; }

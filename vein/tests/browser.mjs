@@ -64,6 +64,8 @@ async function check(name, args, body, options = {}) {
 }
 
 const settled = async (page) => {
+  // An edit shows up as something to wait for a frame later, or once the server passed it on.
+  await page.waitForTimeout(150)
   await page.waitForFunction(() => document.querySelector('#layers li') && !document.body.classList.contains('busy'))
   await page.waitForTimeout(150)
 }
@@ -387,6 +389,43 @@ await check('adding, moving and removing points and shapes', ['ramp.tif'], async
   assert.equal(lines.length, 1 + 3 + 4)
   assert.match(lines[4], /^1,rectangle,0,2\.0,/)
   await assert.rejects(server.vein('save', file), /exists already/)
+})
+
+await check('turning a volume in 3D', ['volume.tif', 'dots.npy'], async (page, server) => {
+  const other = await (await browser.newContext({ viewport: { width: 900, height: 600 } })).newPage()
+  await other.goto(server.url)
+  await settled(page)
+  await page.click('#solid')
+  for (const p of [page, other]) {
+    await settled(p)
+    assert.equal(await p.getAttribute('#solid', 'aria-pressed'), 'true')
+  }
+  assert.match(await compare(page, server, 'solid'), /view: 3D, Z deep, y down, x across, turned 0,0,0/)
+  // The point on the front corner follows the pointer.
+  await drag(page, [[400, 300], [520, 360]])
+  await settled(page)
+  await settled(other)
+  const words = await compare(page, server, 'turned')
+  const [a, b] = words.match(/turned ([^,]+),([^,]+),/).slice(1).map(Number)
+  assert.ok(a < -5 && b < -10, words)
+  await page.keyboard.down('Shift')
+  await drag(page, [[400, 300], [300, 300]])
+  await page.keyboard.up('Shift')
+  await settled(page)
+  assert.match(await compare(page, server, 'moved'), new RegExp(`turned ${a},${b},`))
+  await page.click('#layers li:last-child')
+  await page.selectOption('#rendering', 'iso')
+  await settled(page)
+  await compare(page, server, 'surface')
+  await server.vein('set', '--angles', '10,20,30')
+  await settled(page)
+  assert.match(await compare(page, server, 'set'), /turned 10,20,30/)
+  await other.click('#solid')
+  await settled(page)
+  await settled(other)
+  // An agent sees the window used last.
+  assert.match(await compare(other, server, 'flat'), /view: y down/)
+  await other.context().close()
 })
 
 await check('two browsers and an agent share one view', ['ramp.tif'], async (page, server) => {

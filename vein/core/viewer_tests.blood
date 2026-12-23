@@ -356,3 +356,35 @@ test "polygons are filled exactly, dents included" {
     m.drop([1])
     assert m.faces.len() == 12 && m.starts == [0, 4]
 }
+
+test "camera angles survive becoming a rotation" {
+    for angles in [[0.0f64, 0.0, 0.0], [20.0, 30.0, 10.0], [-170.0, 80.0, 95.0], [45.0, -89.0, -120.0]] {
+        let back = angles_of(rotation(angles))
+        for i in 0u64..3 { assert std.f64.abs(back[i] - angles[i]) < 1.0e-6 }
+    }
+    // Along an axis other angles may do, but the rotation is the same.
+    let (one, two) = (rotation([30.0, 90.0, 20.0]), rotation(angles_of(rotation([30.0, 90.0, 20.0]))))
+    for i in 0u64..9 { assert std.f64.abs(one[i] - two[i]) < 1.0e-3 }
+}
+
+test "pictures are coarse while something moves and sharp once it rests" {
+    let r = Reel.new()
+    let canvas = Canvas { wide: 100.0, high: 100.0, ratio: 1.0 }
+    let camera = Camera { home: true, center: [], zoom: 1.0, angles: [0.0, 0.0, 0.0] }
+    assert (r.next_shot(0.0, canvas, camera) ?? return assert false).coarse
+    assert r.next_shot(500.0, canvas, camera) is .None
+    r.expose()
+    assert (r.next_shot(510.0, canvas, camera) ?? return assert false).coarse
+    r.expose()
+    // Two are under way already.
+    assert r.next_shot(520.0, canvas, camera) is .None
+    r.landed()
+    assert (r.next_shot(530.0, canvas, camera) ?? return assert false).coarse
+    r.landed()
+    r.landed()
+    assert r.next_shot(600.0, canvas, camera) is .None
+    let last = r.next_shot(700.0, canvas, camera) ?? return assert false
+    assert !last.coarse && last.id == 4
+    r.landed()
+    assert !r.busy()
+}

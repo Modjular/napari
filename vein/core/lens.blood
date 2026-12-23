@@ -166,7 +166,7 @@ pub fn Scene.sketch(s: Scene, l: Layer, at: [u64], c: Canvas) -> Sketch {
                 for k in a + 1..b {
                     let now = m.at[k * m.rank]
                     // The part of the way made up to now, as far back as the tail reaches.
-                    if m.at[(k - 1) * m.rank] >= time || now < time - l.style.tail.to_f64() { continue }
+                    if time.is_finite() && (m.at[(k - 1) * m.rank] >= time || now < time - l.style.tail.to_f64()) { continue }
                     if !(p.along(m, k - 1) && p.along(m, k)) { continue }
                     p.stroke(p.place(l, m, k - 1), p.place(l, m, k), wide, 0.0, 0, if chosen { 0x00ffff } else { p.color(l, m, k) }, 255, 0)
                 }
@@ -206,7 +206,8 @@ pub fn Pen.whole(p: Pen, m: Marks, a: u64, b: u64) -> bool {
 }
 
 priv fn Pen.spot(p: Pen, l: Layer, at: [f64]) -> Spot3 {
-    let world: [f64; 3] = [p.lens.center[0], 0.0, 0.0]
+    // A layer without depth lies at position 0 of it.
+    let world: [f64; 3] = [0.0, 0.0, 0.0]
     for i in 0u64..3 { if p.own[i] is .Some(k) { world[i] = l.origin[k] + at[k] * l.scale[k] } }
     let (x, y, z) = p.lens.see(world[0], world[1], world[2])
     Spot3 { x, y, z }

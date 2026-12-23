@@ -48,6 +48,11 @@ ring = [(400 + 200 * np.cos(a), 300 + 200 * np.sin(a)) for a in np.linspace(0, 2
 rows = [f'v {x} {y} 0' for x, y in ring] + ['v 400 300 4'] + [f'f {i + 1} {(i + 1) % 16 + 1} 17' for i in range(16)]
 (root / 'cone.obj').write_text('\n'.join(rows))
 
+grid = np.indices((40, 120, 160))
+volume = sum(4000 * np.exp(-sum((g - c) ** 2 for g, c in zip(grid, at)) / 200) for at in ((10, 40, 40), (30, 60, 110), (20, 90, 60)))
+tifffile.imwrite(root / 'volume.tif', volume.astype('u2'), metadata={'axes': 'ZYX'})
+np.save(root / 'dots.npy', np.array([[10, 40, 40], [30, 60, 110], [20, 90, 60], [0, 0, 0]]))
+
 channels = np.zeros((2, 600, 800), 'u2')
 channels[0, :, :400] = 1000
 channels[1, :300, :] = 1000

@@ -499,13 +499,96 @@ def check_positions(binary, root):
     assert mesh.split() == 'v 1.0 2.0 3.0 v 4.0 5.0 6.5 v 7.0 8.0 10.0 v 0.0 0.0 0.0 f 1 2 3 f 1 3 4'.split(), 'mesh'
 
 
+def rays(volume, scale, angles, zoom, size, pick):
+    """Samples along the ray through every pixel, nearest first, for a camera on the middle of `volume`."""
+    a, b, c = np.radians(angles)
+    turn = np.eye(3)
+    # Around the columns, then the rows, then the line of sight; axes are depth, rows, columns.
+    for angle, i, k in ((a, 0, 1), (b, 0, 2), (c, 1, 2)):
+        one = np.eye(3)
+        one[[i, i, k, k], [i, k, i, k]] = np.cos(angle), -np.sin(angle), np.sin(angle), np.cos(angle)
+        turn = one @ turn
+    shape = np.array(volume.shape)
+    scale = np.array(scale, 'f8')
+    y, x = ((np.arange(n) + 0.5 - n / 2) / zoom for n in size)
+    reach = np.linalg.norm(shape * scale) / 2
+    for z in np.arange(-reach, reach, 0.3):
+        screen = np.stack(np.broadcast_arrays(z, y[:, None], x[None]), -1)
+        at = (screen @ turn) / scale + (shape - 1) / 2
+        inside = ((at >= -0.5) & (at < shape - 0.5)).all(-1)
+        at = np.clip(at, 0, shape - 1)
+        if pick:
+            near = np.floor(at + 0.5).astype(int)
+            yield np.where(inside, volume[tuple(np.moveaxis(near, -1, 0))], 0)
+            continue
+        low = np.minimum(at.astype(int), np.maximum(shape - 2, 0))
+        part = at - low
+        value = 0
+        for corner in product((0, 1), repeat=3):
+            weight = np.prod(np.where(corner, part, 1 - part), -1)
+            value = value + weight * volume[tuple(np.moveaxis(np.minimum(low + corner, shape - 1), -1, 0))]
+        yield np.where(inside, value, -np.inf)
+
+
+def check_volumes(binary, root):
+    """Compares the 3D view with rays followed in numpy."""
+    grid = np.indices((24, 70, 90)).astype('f8')
+    solid = sum(
+        height * np.exp(-sum(((g - c) * s) ** 2 for g, c, s in zip(grid, center, (3, 1, 1))) / (2 * width**2))
+        for center, width, height in (((8, 20, 30), 11, 3000), ((16, 50, 60), 9, 2000), ((12, 40, 15), 8, 2500), ((5, 60, 85), 9, 2800))
+    )
+    things = np.where(solid > 800, 1 + (grid[2] // 30), 0)
+    size = (75, 100)
+    for name, data, limits in (('u2', solid.astype('u2'), (200, 3000)), ('f4', (solid / 1000 - 5).astype('f4'), (-4.8, -2)), ('i4', things.astype('i4'), None)):
+        path = root / f'volume_{name}.zarr'
+        group = zarr.create_group(str(path), zarr_format=2)
+        group.create_array('0', shape=data.shape, dtype=data.dtype, chunks=(8, 64, 64))[...] = data
+        group.attrs.update({'multiscales': [{
+            'version': '0.4', 'axes': [{'name': n, 'type': 'space'} for n in 'zyx'],
+            'datasets': [{'path': '0', 'coordinateTransformations': [{'type': 'scale', 'scale': [3, 1, 1]}]}],
+        }]})
+        server = Server(binary, path)
+        try:
+            def change(*words):
+                subprocess.run([binary, 'set', '--session', server.base.rsplit(':', 1)[1], *words], env=ENV, check=True, capture_output=True, text=True)
+
+            change('--3d', 'on')
+            change(*(('--kind', 'labels') if limits is None else ('--contrast', f'{limits[0]},{limits[1]}')))
+            for angles, zoom in (((0, 0, 0), 0.73), ((25, 40, 15), 0.73), ((-100, 10, 170), 1.3), ((30, -65, 5), 0.4)):
+                def view():
+                    camera = {'home': False, 'center': [34.5, 34.5, 44.5], 'zoom': zoom, 'angles': angles}
+                    raw = server.post('/api/shot', {'id': 1, 'canvas': {'wide': size[1], 'high': size[0], 'ratio': 1}, 'camera': camera, 'coarse': False})
+                    return np.asarray(Image.open(io.BytesIO(raw)).convert('RGB')).astype(int)
+
+                got = view()
+                if limits is None:
+                    want = np.zeros(size)
+                    for sample in rays(data, (3, 1, 1), angles, zoom, size, True):
+                        want = np.where(want == 0, sample, want)
+                    assert ((got.max(-1) > 0) != (want > 0)).mean() < 0.01, f'labels: outline at {angles}'
+                    hue = got / np.maximum(got.max(-1), 1)[..., None]
+                    colors = [np.median(hue[(want == n) & (got.max(-1) > 0)], 0) for n in (1, 2, 3)]
+                    best = 1 + np.argmin([abs(hue - c).sum(-1) for c in colors], 0)
+                    assert (best != want)[(want > 0) & (got.max(-1) > 0)].mean() < 0.03, f'labels: colors at {angles}'
+                    continue
+                want = np.maximum.reduce(list(rays(data, (3, 1, 1), angles, zoom, size, False)))
+                gray = np.clip((want - limits[0]) / (limits[1] - limits[0]), 0, 1) * 255
+                off = abs(got[..., 0] - gray)
+                assert (off > 6).mean() < 0.005, f'{name}: {(off > 6).mean():.2%} differ at {angles}, by up to {off.max():.0f}'
+                change('--rendering', 'iso')
+                assert ((view().max(-1) > 0) != (want > sum(limits) / 2)).mean() < 0.005, f'{name}: surface at {angles}'
+                change('--rendering', 'mip')
+        finally:
+            server.close()
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2] if len(sys.argv) > 2 else ''
     root = Path(tempfile.mkdtemp(prefix='vein-'))
     try:
         cases = [c for make in (tiff_cases, zarr_cases, raster_cases, numpy_cases) for c in make(root) if only in c[0]]
-        extra = [f for f in (check_painting, check_positions) if only in f.__name__]
+        extra = [f for f in (check_painting, check_positions, check_volumes) if only in f.__name__]
 
         def run(case):
             try:

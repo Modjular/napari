@@ -48,6 +48,8 @@
     <span class="field timed"><input id="tail" type="range" min="0" max="100" step="1"><output id="tail-out"></output></span>
     <label for="label" class="labeled">label</label>
     <span class="field labeled"><input id="label" type="number" min="0" max="4294967294" step="1"><canvas id="label-color" width="1" height="1"></canvas><button id="undo" title="Undo (Ctrl Z)">undo</button></span>
+    <label for="rendering" class="solid">rendering</label>
+    <span class="field solid"><select id="rendering"><option value="mip">brightest</option><option value="iso">surface</option><option value="translucent">cloud</option></select></span>
     <label for="kind" class="countable">show as</label>
     <span class="field countable"><select id="kind"><option value="Image">image</option><option value="Labels">labels</option></select></span>
     <div id="tools" role="toolbar" aria-label="Tools"></div>
@@ -56,6 +58,7 @@
   <ul id="layers" aria-label="Layer list"></ul>
   <footer>
     <button id="home" title="Fit everything in the window (Home)">reset view</button>
+    <button id="solid" title="Turn the volume in 3D" hidden>3D</button>
     <button id="roll" title="Look along the next axis" hidden>roll axes</button>
   </footer>
 </aside>

@@ -49,9 +49,9 @@ async function reach(path, options) {
   }
 }
 
-export async function bytes(path) {
+export async function bytes(path, options) {
   for (;;) {
-    const answer = await reach(path)
+    const answer = await reach(path, options)
     try {
       return await answer.arrayBuffer()
     } catch {

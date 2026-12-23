@@ -10,6 +10,8 @@ pub struct Session {
     /// Differs every time, so a browser never takes tiles of another session from its cache.
     pub id: str,
     priv live: Mutex<Live>,
+    /// What the 3D view has in memory. Held while a picture is drawn.
+    pub vault: Mutex<Vault>,
 }
 
 /// The scene and the number of batches that made it.
@@ -28,11 +30,12 @@ pub struct Batch { pub rev: u64, pub client: str, pub edits: Vec<vein.core.Edit>
 pub struct Change { pub client: str, pub edits: Vec<vein.core.Edit> }
 
 pub fn Session.new(move lib: Library, move scene: vein.core.Scene, move id: str) -> Session {
-    Session { lib, id, live: Mutex.new(Live { rev: 0, scene, ink: Ink.new() }) }
+    Session { lib, id, live: Mutex.new(Live { rev: 0, scene, ink: Ink.new() }), vault: Mutex.new(Vault { volumes: [] }) }
 }
 
 pub fn Session.close(move s: Session) {
-    let Session { lib, live, .. } = move s
+    let Session { lib, live, vault, .. } = move s
+    let _ = Mutex.into_inner(move vault)
     let _ = Mutex.into_inner(move live)
     Library.close(move lib)
 }

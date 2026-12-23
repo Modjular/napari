@@ -8,7 +8,7 @@ pub struct Unclear { pub message: str }
 @derive(std.Json)
 pub struct Phrase { pub name: str, pub value: str }
 
-priv const SETTINGS: str = "layer, view, zoom, center, name, visible, opacity, blending, gamma, contrast, colormap, interpolation, kind, size, width, edge, filled, symbol, tail, label"
+priv const SETTINGS: str = "layer, view, 3d, angles, rendering, zoom, center, name, visible, opacity, blending, gamma, contrast, colormap, interpolation, kind, size, width, edge, filled, symbol, tail, label"
 
 priv fn unclear(message: str) -> Unclear { Unclear { message: message.clone() } }
 
@@ -35,6 +35,20 @@ priv fn Scene.read(s: Scene, p: Phrase) -> Edit fails { Unclear } {
     match p.name {
         "layer" => return .Select { layer: s.named(v)? },
         "view" => return .Order { order: s.facing(v)? },
+        "3d" => {
+            let on = switch(v, p.name)?
+            if on && s.axes.len() < 3 { fail unclear("--3d needs an image or positions with 3 axes") }
+            return .Solid { on }
+        },
+        "angles" => {
+            if !s.solid { fail unclear("--angles is for the 3D view; add --3d on") }
+            let given: Vec<f64> = []
+            for part in v.split(",") { given.push(number(part.trim(), p.name)?) }
+            if given.len() != 3 { fail unclear("--angles takes three numbers in degrees, as in --angles 30,20,0") }
+            let camera = s.camera_at(s.eye(s.canvas))
+            camera.angles = given
+            return .Camera { camera }
+        },
         "zoom" => {
             let camera = s.camera.clone()
             if v == "fit" {
@@ -92,6 +106,10 @@ priv fn Scene.read(s: Scene, p: Phrase) -> Edit fails { Unclear } {
         "symbol" => {
             if !(symbols().contains(v)) { fail unclear("--symbol takes one of ${list(symbols())}") }
             .Symbol { name: v.clone() }
+        },
+        "rendering" => {
+            if !(renderings().contains(v)) { fail unclear("--rendering takes one of ${list(renderings())}") }
+            .Rendering { name: v.clone() }
         },
         "tail" => .Tail { n: std.num.parse_u64(v) ?? fail unclear("--tail takes a number of steps") },
         "label" => .Label { n: std.num.parse_u64(v) ?? fail unclear("--label takes a whole number") },
@@ -222,7 +240,10 @@ pub fn Viewer.report(v: Viewer, value: str) -> str {
     let (row, col) = s.across()
     let (r0, r1) = v.visible(row)
     let (c0, c1) = v.visible(col)
-    out.push("view: ${s.axes[row].name} down $r0..$r1, ${s.axes[col].name} across $c0..$c1, zoom ${brief(v.percent())}%")
+    if s.solid {
+        let a = s.camera.angles
+        out.push("view: 3D, ${s.axes[s.order[s.order.len() - 3]].name} deep, ${s.axes[row].name} down, ${s.axes[col].name} across, turned ${brief(a[0])},${brief(a[1])},${brief(a[2])}, zoom ${brief(v.percent())}%")
+    } else { out.push("view: ${s.axes[row].name} down $r0..$r1, ${s.axes[col].name} across $c0..$c1, zoom ${brief(v.percent())}%") }
     if s.camera.home { out.push(" (fit)") }
     out.push("\n")
     for i in 0..s.axes.len() {
@@ -244,6 +265,7 @@ pub fn Viewer.report(v: Viewer, value: str) -> str {
         if !(l.kind == .Labels) && !(l.raster is .Some(r) && r.comps > 1) {
             out.push(", colormap ${if l.colormap == "custom" { "#${hex(l.tint)}" } else { l.colormap.clone() }}")
         }
+        if s.solid && l.raster is .Some(r) && r.comps > 1 { out.push(", color, not shown in 3D") } else if s.solid && l.kind == .Image { out.push(", drawn as ${l.style.rendering}") }
         if l.gamma != 1.0 { out.push(", gamma ${brief(l.gamma)}") }
         if l.opacity != 1.0 { out.push(", opacity ${brief(l.opacity)}") }
         out.push(", ${l.blending}\n")

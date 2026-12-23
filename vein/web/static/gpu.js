@@ -378,6 +378,36 @@ class Marks {
   }
 }
 
+// ── Pictures ────────────────────────────────────────────────────────────────────────────────
+
+const PICTURE_FRAGMENT = `#version 300 es
+precision highp float;
+uniform sampler2D u_picture;
+uniform vec2 u_canvas;
+out vec4 color;
+void main() { color = vec4(texture(u_picture, vec2(gl_FragCoord.x, u_canvas.y - gl_FragCoord.y) / u_canvas).rgb, 1); }`
+
+let picture
+
+/** Takes a picture from the server for the frames to come. */
+export function hang(bitmap) {
+  picture ??= { shader: compile(WHOLE, PICTURE_FRAGMENT), texture: texture(gl.TEXTURE_2D, gl.LINEAR) }
+  gl.bindTexture(gl.TEXTURE_2D, picture.texture)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
+  bitmap.close()
+}
+
+function show() {
+  gl.useProgram(picture.shader.program)
+  gl.activeTexture(gl.TEXTURE0)
+  gl.bindTexture(gl.TEXTURE_2D, picture.texture)
+  gl.uniform1i(picture.shader.at.u_picture, 0)
+  gl.uniform2f(picture.shader.at.u_canvas, canvas.width, canvas.height)
+  gl.blendEquation(gl.FUNC_ADD)
+  gl.blendFunc(gl.ONE, gl.ZERO)
+  gl.drawArrays(gl.TRIANGLES, 0, 3)
+}
+
 const stages = new Map()
 
 /** Draws a `Frame`. Textures are made when a stage first appears and freed when it is gone. */
@@ -398,6 +428,7 @@ export function draw(frame) {
   gl.viewport(0, 0, canvas.width, canvas.height)
   gl.clearColor(0, 0, 0, 1)
   gl.clear(gl.COLOR_BUFFER_BIT)
+  if (frame.solid && picture) show()
   frame.draws.forEach(({ Tiles, Marks: marks }, i) => {
     if (Tiles) return stages.get(Tiles.draw.stage).draw(Tiles.draw, i === 0)
     const known = sketches.get(marks.layer)

@@ -109,6 +109,8 @@ pub struct Style {
     pub tail: u64,
     /// The label the brush paints.
     pub label: u64,
+    /// How a volume is drawn in 3D, one of [[renderings]].
+    pub rendering: str,
 }
 
 @derive(std.Json)
@@ -132,7 +134,7 @@ pub fn Layer.bare(name: str, kind: Kind, move names: Vec<str>) -> Layer {
         first: Vec.filled<f64>(rank, 0.0), last: Vec.filled<f64>(rank, 0.0), version: 0, visible: true, opacity: 1.0,
         blending: "translucent", gamma: 1.0, limits: .None, range: Window { lo: 0.0, hi: 1.0 }, colormap: "gray", tint: 0xffffff,
         linear: false, raster: .None, marks: .None,
-        style: Style { size: 1.0, width: 1.0, edge: 0xffffff, filled: true, symbol: "disc", tail: 30, label: 1 },
+        style: Style { size: 1.0, width: 1.0, edge: 0xffffff, filled: true, symbol: "disc", tail: 30, label: 1, rendering: "mip" },
     }
 }
 
@@ -340,6 +342,12 @@ pub fn Scene.eye(s: Scene, c: Canvas) -> Eye {
     let (left, right) = s.extent(col)
     // napari's 5% margin.
     let zoom = 0.95 * std.num.min(c.high / (bottom - top), c.wide / (right - left)) / c.ratio
+    if s.solid {
+        // However it is turned.
+        let (front, back) = s.extent(s.order[s.order.len() - 3])
+        let (z, y, x) = (back - front, bottom - top, right - left)
+        zoom = 0.95 * std.num.min(c.high, c.wide) / std.f64.sqrt(z * z + y * y + x * x) / c.ratio
+    }
     Eye { y: (top + bottom) * 0.5, x: (left + right) * 0.5, zoom }
 }
 
