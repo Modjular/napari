@@ -352,9 +352,10 @@ priv fn array_v3(dir: str, meta: std.json.Value) -> Array fails { vein.Bad } {
         if inner_shape.len() != chunk.len() { fail bad("$dir: bad inner chunk shape") }
         let count: u64 = 1
         for i in 0..chunk.len() {
-            if inner_shape[i] == 0 || chunk[i] % inner_shape[i] != 0 { fail bad("$dir: bad inner chunk shape") }
-            count *= chunk[i] / inner_shape[i]
+            if inner_shape[i] == 0 || chunk[i] == 0 || chunk[i] % inner_shape[i] != 0 { fail bad("$dir: bad inner chunk shape") }
+            count = vein.product([count, chunk[i] / inner_shape[i]])?
         }
+        if count > MAX_CHUNK_BYTES / 16 { fail bad("$dir: too many chunks in one shard") }
         shard = .Some(Shard { outer: move chunk, count, index_checksum: checksum, index_first: text_of(conf, "index_location") == "start" })
         chunk = move inner_shape
     } else {

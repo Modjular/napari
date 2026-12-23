@@ -4,9 +4,11 @@ namespace vein.tiff
 
 priv const READ_AHEAD: u64 = 4096
 priv const MAX_PAGES: u64 = 1_000_000
-priv const MAX_BLOCK_BYTES: u64 = 1u64 << 31
-/// Thin strips are read together until a chunk is at least this many rows tall.
+/// The largest strip or tile, once decoded. Only damaged files claim more.
+priv const MAX_BLOCK_BYTES: u64 = 1u64 << 30
+/// Thin strips are read together until a chunk is about this many rows tall or this large.
 priv const STRIP_ROWS: u64 = 256
+priv const STRIP_BYTES: u64 = 32u64 << 20
 
 priv const RGB: u64 = 2
 priv const YCBCR: u64 = 6
@@ -198,8 +200,10 @@ priv fn parse_page(mut c: Cursor, fd: std.os.Fd, at: u64) -> Parsed needs { std.
         if p.compression != 1 { fail bad("a TIFF page is missing strip sizes") }
         p.counts = Vec.filled<u64>(blocks, block_size(p))
     }
+    p.offsets.truncate(blocks)
+    p.counts.truncate(blocks)
     if p.compression == 1 && !p.tiled { split_strips(mut p) }
-    if vein.product([p.block_w, p.block_h, p.samples, 8])? > MAX_BLOCK_BYTES * 8 { fail bad("a TIFF strip or tile is too large") }
+    if vein.product([p.block_w, p.block_h, p.samples, p.sample.size()])? > MAX_BLOCK_BYTES { fail bad("a TIFF strip or tile is too large") }
     Parsed { page: move p, text, next }
 }
 
@@ -457,7 +461,11 @@ priv fn shaped_axes(text: str, page: Page, mut names: Vec<str>, mut sizes: Vec<u
 // ── Chunks ──────────────────────────────────────────────────────────────────────────────────
 
 /// Strips read together as one chunk; always one for tiles.
-priv fn strips(p: Page) -> u64 { if p.tiled { 1 } else { std.num.max(STRIP_ROWS / p.block_h, 1) } }
+priv fn strips(p: Page) -> u64 {
+    if p.tiled { return 1 }
+    let size = p.block_w * p.block_h * p.samples * p.sample.size()
+    std.num.max(std.num.min(STRIP_ROWS / p.block_h, STRIP_BYTES / size), 1)
+}
 
 /// The chunk shape for the axes of `l`: the leading axes, Y, X and, for RGB, the samples.
 pub fn Level.chunk(l: Level, lead: u64) -> Vec<u64> {

@@ -174,7 +174,7 @@ pub fn Viewer.new(move meta: Meta) -> Viewer {
     for l in meta.layers {
         // Like numpy, axes line up from the last one back.
         while axes.len() < l.axes.len() {
-            axes.insert(0, Axis { name: l.axes[l.axes.len() - axes.len() - 1].clone(), len: 1, at: 0 }) catch { _ => break }
+            axes.insert(0, Axis { name: l.axes[l.axes.len() - axes.len() - 1].clone(), len: 1, at: 0 }) catch { std.NotFound { .. } => break }
         }
         let skip = axes.len() - l.axes.len()
         for i in 0..l.lead.len() { axes[skip + i].len = std.num.max(axes[skip + i].len, l.lead[i]) }
@@ -332,6 +332,7 @@ pub fn Viewer.select(mut v: Viewer, layer: u64) {
     }
 }
 
+@derive(Copy)
 pub enum Setting { Visible, Opacity, Gamma, Low, High, Linear }
 
 pub fn Viewer.set(mut v: Viewer, layer: u64, what: Setting, x: f64) {

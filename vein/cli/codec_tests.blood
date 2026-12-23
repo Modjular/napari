@@ -20,7 +20,7 @@ test "damaged streams fail instead of trapping" {
         let _ = try zstd(part, 1000)
         let _ = try lz4_sized(part, 1000)
         let _ = try blosc(part, 1000)
-        let _ = packbits(part, 1000)
+        assert packbits(part, 1000).len() <= 1000
     }
 }
 

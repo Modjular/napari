@@ -34,7 +34,7 @@ pub struct LayerMeta {
     pub visible: bool,
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct LevelMeta {
     pub h: u64,
     pub w: u64,

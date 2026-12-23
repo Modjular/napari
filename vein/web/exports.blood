@@ -12,8 +12,8 @@ priv fn bytes_of(text: str) -> Vec<u8> {
 /// Opens a viewer on the JSON of `/api/meta`, or returns 0 when it cannot be read.
 @export("vein_open")
 pub fn vein_open(meta: [u8]) -> u64 {
-    let text = std.bytes.to_str(meta) catch { _ => return 0 }
-    let parsed: vein.core.Meta = std.json.decode(text) catch { _ => return 0 }
+    let text = std.bytes.to_str(meta) catch { std.Malformed { .. } => return 0 }
+    let parsed: vein.core.Meta = std.json.decode(text) catch { std.json.Bad { .. } => return 0 }
     std.hot.box_new<State>(State { viewer: vein.core.Viewer.new(move parsed), outbox: [] })
 }
 
@@ -171,7 +171,7 @@ pub fn vein_set(h: u64, layer: u32, what: u32, x: f64) {
 pub fn vein_name(h: u64, layer: u32, what: u32, name: [u8]) {
     let .Some(s) = std.hot.try_box_take<State>(h) else { return }
     defer { std.hot.box_put<State>(h, move s) }
-    let text = std.bytes.to_str(name) catch { _ => return }
+    let text = std.bytes.to_str(name) catch { std.Malformed { .. } => return }
     if what == 0 { s.viewer.set_colormap(layer.to_u64(), text) } else { s.viewer.set_blending(layer.to_u64(), text) }
 }
 

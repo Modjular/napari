@@ -26,6 +26,7 @@ import zarr
 from PIL import Image
 
 TILE = 512
+WAIT = 30  # seconds for one request
 rng = np.random.default_rng(7)
 
 
@@ -215,6 +216,11 @@ def raster_cases(root):
     yield save('rgba.png', rgba)
     yield save('gray16.png', smooth((520, 530), 'u2'))
     yield save('rgb.bmp', smooth((200, 300, 3), 'u1'))
+    yield save('rgb.webp', smooth((200, 300, 3), 'u1'), lossless=True)
+    path = root / 'gray.gif'
+    gray = smooth((200, 300), 'u1')
+    Image.fromarray(gray).save(path)
+    yield 'gray.gif', path, np.asarray(Image.open(path).convert('L'))
     yield save('jpeg_photo.jpg', smooth((200, 300, 3), 'u1'), quality=90)
 
 
@@ -254,7 +260,7 @@ class Server:
     def get(self, path):
         request = urllib.request.Request(self.base + path, headers={'Authorization': f'Bearer {self.token}'})
         try:
-            with urllib.request.urlopen(request, timeout=30) as answer:
+            with urllib.request.urlopen(request, timeout=WAIT) as answer:
                 return answer.read()
         except urllib.error.HTTPError as error:
             raise RuntimeError(f'{path}: {error.code} {error.read().decode()}') from None
