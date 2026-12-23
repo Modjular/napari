@@ -123,11 +123,12 @@ pub fn Viewer.restart(mut v: Viewer, move scene: Scene) {
     v.changed = true
 }
 
-/// Sets the canvas size, in device pixels.
+/// Sets the canvas size, in device pixels. A window that was not the last one used stays so:
+/// its controls may have grown because of what happened in another.
 pub fn Viewer.resize(mut v: Viewer, canvas: Canvas) {
     if !(canvas.wide > 0.0 && canvas.high > 0.0 && canvas.ratio > 0.0) { return }
+    if v.canvas == v.replica.scene.canvas { v.active = true }
     v.canvas = canvas
-    v.active = true
     v.reel.expose()
     v.changed = true
 }

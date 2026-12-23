@@ -250,8 +250,11 @@ test "two windows settle on one canvas size" {
     // Somebody else resizes; this window must not argue.
     v.receive([.Canvas { canvas: Canvas { wide: 50.0, high: 50.0, ratio: 2.0 } }], false)
     assert v.frame(2.0).edits.len() == 0
+    // Nor may it when its controls grow because of what happened there.
+    v.resize(Canvas { wide: 1000.0, high: 970.0, ratio: 1.0 })
+    assert v.frame(3.0).edits.len() == 0
     v.pan(1.0, 0.0)
-    assert v.frame(3.0).edits.len() == 2
+    assert v.frame(4.0).edits.len() == 2
 }
 
 priv fn stroke(path: [f64], radius: f64, value: u64) -> Stroke { Stroke { row: 0, col: 1, at: [0, 0], path: path.to_vec(), radius, value, first: true } }
