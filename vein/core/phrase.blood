@@ -8,7 +8,7 @@ pub struct Unclear { pub message: str }
 @derive(std.Json)
 pub struct Phrase { pub name: str, pub value: str }
 
-priv const SETTINGS: str = "layer, view, zoom, center, name, visible, opacity, blending, gamma, contrast, colormap, interpolation"
+priv const SETTINGS: str = "layer, view, zoom, center, name, visible, opacity, blending, gamma, contrast, colormap, interpolation, kind, size, width, edge, filled, symbol, tail, label"
 
 priv fn unclear(message: str) -> Unclear { Unclear { message: message.clone() } }
 
@@ -67,7 +67,7 @@ priv fn Scene.read(s: Scene, p: Phrase) -> Edit fails { Unclear } {
     }
     let to: Setting = match p.name {
         "name" => .Name { text: v.clone() },
-        "visible" => .Visible { on: match v { "on" | "yes" | "true" | "1" => true, "off" | "no" | "false" | "0" => false, _ => fail unclear("--visible takes on or off") } },
+        "visible" => .Visible { on: switch(v, p.name)? },
         "opacity" => .Opacity { x: number(v, p.name)? },
         "gamma" => .Gamma { x: number(v, p.name)? },
         "blending" => {
@@ -84,6 +84,20 @@ priv fn Scene.read(s: Scene, p: Phrase) -> Edit fails { Unclear } {
                 if !(colormap_names().contains(v)) { fail unclear("--colormap takes a color like #ff8800 or one of ${list(colormap_names())}") }
                 .Colormap { name: v.clone() }
             }
+        },
+        "size" => .Size { x: number(v, p.name)? },
+        "width" => .Width { x: number(v, p.name)? },
+        "edge" => .Edge { rgb: color(v) ?? fail unclear("--edge takes a color like #ff8800") },
+        "filled" => .Filled { on: switch(v, p.name)? },
+        "symbol" => {
+            if !(symbols().contains(v)) { fail unclear("--symbol takes one of ${list(symbols())}") }
+            .Symbol { name: v.clone() }
+        },
+        "tail" => .Tail { n: std.num.parse_u64(v) ?? fail unclear("--tail takes a number of steps") },
+        "label" => .Label { n: std.num.parse_u64(v) ?? fail unclear("--label takes a whole number") },
+        "kind" => {
+            if !s.layers[s.chosen()?].countable() { fail unclear("--kind is for images of whole numbers") }
+            .Kind { kind: match v { "image" => .Image, "labels" => .Labels, _ => fail unclear("--kind takes image or labels") } }
         },
         "interpolation" => .Linear { on: match v { "linear" => true, "nearest" => false, _ => fail unclear("--interpolation takes nearest or linear") } },
         _ => {
@@ -118,6 +132,14 @@ priv fn pair(text: str, name: str) -> (f64, f64) fails { Unclear } {
     (out[0], out[1])
 }
 
+priv fn switch(text: str, name: str) -> bool fails { Unclear } {
+    match text {
+        "on" | "yes" | "true" | "1" => true,
+        "off" | "no" | "false" | "0" => false,
+        _ => fail unclear("--$name takes on or off"),
+    }
+}
+
 /// `#rrggbb`.
 priv fn color(text: str) -> Option<u32> {
     let raw: [u8] = text
@@ -136,7 +158,7 @@ priv fn Scene.chosen(s: Scene) -> u64 fails { Unclear } {
 }
 
 /// The id of the layer called `text`, by id, name, or an unmistakable part of the name.
-priv fn Scene.named(s: Scene, text: str) -> u64 fails { Unclear } {
+pub fn Scene.named(s: Scene, text: str) -> u64 fails { Unclear } {
     let id = std.num.parse_u64(text) ?? 0
     if s.find(id) is .Some(_) { return id }
     let hits: Vec<u64> = []
@@ -213,8 +235,13 @@ pub fn Viewer.report(v: Viewer, value: str) -> str {
         let l = s.layers[s.layers.len() - 1 - k]
         out.push("${if l.id == s.selected { "*" } else { " " }} ${l.id} ${l.name}: ${l.about}")
         if !l.visible { out.push(", hidden") }
-        if l.limits is .Some(w) { out.push(", contrast ${brief(w.lo)},${brief(w.hi)}") }
-        if l.raster is .Some(r) && r.comps == 1 {
+        if l.limits is .Some(w) && l.kind == .Image { out.push(", contrast ${brief(w.lo)},${brief(w.hi)}") }
+        if l.kind == .Labels { out.push(", labels, brush ${brief(l.style.size)}, label ${l.style.label}") }
+        if l.marks is .Some(m) {
+            out.push(", size ${brief(l.style.size)}, width ${brief(l.style.width)}")
+            if m.chosen.len() > 0 { out.push(", ${m.chosen.len()} selected") }
+        }
+        if !(l.kind == .Labels) && !(l.raster is .Some(r) && r.comps > 1) {
             out.push(", colormap ${if l.colormap == "custom" { "#${hex(l.tint)}" } else { l.colormap.clone() }}")
         }
         if l.gamma != 1.0 { out.push(", gamma ${brief(l.gamma)}") }

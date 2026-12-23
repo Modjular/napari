@@ -68,6 +68,17 @@ input[type='range']::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 .pair input::-webkit-slider-thumb { pointer-events: auto; }
 .pair input::-moz-range-thumb { pointer-events: auto; }
 
+input[type='number'] { background: var(--primary); border: 0; border-radius: 3px; padding: 3px 7px; flex: 1; min-width: 0; }
+input[type='color'] { width: 26px; height: 20px; padding: 0; border: 0; background: none; flex: none; }
+.check { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+#label-color { width: 16px; height: 16px; border-radius: 2px; flex: none; }
+#tools { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
+#tools:empty { display: none; }
+#tools button[aria-pressed='true'] { background: var(--current); }
+#new { display: flex; gap: 4px; align-items: center; }
+#new span { color: var(--icon); padding: 0 2px; }
+#new #save { margin-left: auto; }
+
 #layers { flex: 1; min-height: 80px; overflow: auto; margin: 0; padding: 4px; list-style: none; background: var(--foreground); border-radius: 4px; }
 #layers li { display: flex; align-items: center; margin-bottom: 2px; border-radius: 3px; background: var(--primary); }
 #layers li.selected { background: var(--current); }
@@ -79,11 +90,11 @@ input[type='range']::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 #layers .name { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 footer { display: flex; gap: 6px; }
 footer button { flex: 1; }
-#tint { width: 26px; height: 20px; padding: 0; border: 0; background: none; flex: none; }
 
 main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) auto auto; min-width: 0; min-height: 0; }
 #view { width: 100%; height: 100%; display: block; background: black; cursor: grab; touch-action: none; }
 #view:active { cursor: grabbing; }
+#view.tool { cursor: crosshair; }
 #axes { padding: 0 10px; }
 #axes:not(:empty) { padding-top: 6px; }
 .axis { display: grid; grid-template-columns: 28px minmax(16px, max-content) minmax(0, 1fr) minmax(76px, max-content); align-items: center; gap: 8px; padding: 2px 0; }

@@ -33,6 +33,15 @@ pub fn halve(src: [u8], h: u64, w: u64, comps: u64, kind: vein.core.Dtype, mut d
     }
 }
 
+/// Writes every second pixel of every second row, `item` bytes each.
+pub fn pick(src: [u8], h: u64, w: u64, item: u64, mut dst: Vec<u8>, to: u64, width: u64) {
+    for y in 0..(h + 1) / 2 {
+        for x in 0..(w + 1) / 2 {
+            for k in 0..item { dst[(to + y * width + x) * item + k] = src[(y * 2 * w + x * 2) * item + k] }
+        }
+    }
+}
+
 /// The common case, without a decision per pixel.
 @overflow(wrap)
 priv fn halve16(src: [u8], h: u64, w: u64, mut dst: Vec<u8>, to: u64, width: u64) {

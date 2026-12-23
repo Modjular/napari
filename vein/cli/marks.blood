@@ -1,0 +1,205 @@
+/// Files of positions: napari's CSV files for points, shapes and tracks, numpy arrays of points
+/// and vectors, and OBJ and STL meshes.
+namespace vein.marks
+
+priv fn bad(message: str) -> vein.Bad { vein.Bad { message: message.clone() } }
+
+/// Whether this file is about positions rather than pixels.
+pub fn reads(path: str) -> bool needs { std.sys.Fs } {
+    let name = std.text.lower(path)
+    if name.ends_with(".csv") || name.ends_with(".obj") || name.ends_with(".stl") { return true }
+    if !name.ends_with(".npy") { return false }
+    let a = vein.numpy.read(path) ?? return false
+    a.shape.len() == 2 && a.shape[1] >= 2 && a.shape[1] <= 4 || a.shape.len() == 3 && a.shape[1] == 2 && a.shape[2] >= 2 && a.shape[2] <= 4
+}
+
+pub fn read(path: str) -> vein.core.Layer needs { std.sys.Fs } fails { vein.Bad } {
+    let name = path.clone()
+    for part in path.split("/") { if part.len() > 0 { name = part.clone() } }
+    let low = std.text.lower(path)
+    if low.ends_with(".npy") {
+        let a = vein.numpy.read(path)?
+        let rank = a.shape[a.shape.len() - 1]
+        let vectors = a.shape.len() == 3
+        let m = vein.core.Marks.new(rank)
+        let x = a.numbers()
+        for i in 0..a.shape[0] {
+            if !vectors {
+                m.add(.Dot, x[i * rank..(i + 1) * rank])
+                continue
+            }
+            // napari stores a start and a direction.
+            let ends = x[i * 2 * rank..(i * 2 + 2) * rank].to_vec()
+            for k in 0..rank { ends[rank + k] = ends[rank + k] + ends[k] }
+            m.add(.Vector, ends)
+        }
+        return vein.core.Layer.marks(name, if vectors { .Vectors } else { .Points }, move m)
+    }
+    let data = std.sys.Fs.read(path) catch { e => fail vein.Bad.of_io(e, path) }
+    if low.ends_with(".csv") { return table(name, std.text.from_utf8_lossy(data))? }
+    let m = if low.ends_with(".obj") { obj(std.text.from_utf8_lossy(data)) } else { stl(data)? }
+    if m.faces.len() == 0 { fail bad("$path has no triangles") }
+    vein.core.Layer.marks(name, .Surface, move m)
+}
+
+// ── CSV ─────────────────────────────────────────────────────────────────────────────────────
+
+/// The column called one of `names`.
+priv fn column(head: [str], names: [str]) -> Option<u64> {
+    for i in 0..head.len() { for n in names { if head[i] == n { return .Some(i) } } }
+    .None
+}
+
+priv fn table(name: str, text: str) -> vein.core.Layer fails { vein.Bad } {
+    let rows: Vec<Vec<str>> = []
+    for line in text.split("\n") {
+        if line.trim().len() == 0 { continue }
+        let row: Vec<str> = []
+        for cell in line.split(",") { row.push(cell.trim().replace("\"", "")) }
+        rows.push(move row)
+    }
+    if rows.len() == 0 { fail bad("$name is empty") }
+    let head: Vec<str> = []
+    let titled = (std.num.parse_f64(rows[0][0]) catch { _ => std.f64.NAN }).is_nan()
+    if titled { for cell in rows.remove(0) ?? [] { head.push(std.text.lower(cell)) } } else {
+        for i in 0..rows[0].len() { head.push("axis-$i") }
+    }
+    // The axes in order: napari's numbered ones, or known names.
+    let axes: Vec<u64> = []
+    for i in 0u64..16 { if column(head, ["axis-$i"]) is .Some(c) { axes.push(c) } }
+    let named: Vec<str> = []
+    if axes.len() == 0 {
+        for known in [["t", "frame", "time"], ["z", "position_z", ""], ["y", "position_y", ""], ["x", "position_x", ""]] {
+            if column(head, known) is .Some(c) {
+                axes.push(c)
+                named.push(known[0].clone())
+            }
+        }
+    }
+    if axes.len() < 2 { fail bad("$name has no columns named axis-0, axis-1 or y, x") }
+    let id = column(head, ["track_id", "track-id", "trackid", "id"])
+    let kinds = column(head, ["shape-type"])
+    let ends: Vec<u64> = []
+    for i in 0u64..16 { if column(head, ["vector-$i", "direction-$i"]) is .Some(c) { ends.push(c) } }
+    let measure = column(head, ["value", "intensity"])
+    let m = vein.core.Marks.new(axes.len())
+    let kind: vein.core.Kind = if kinds is .Some(_) { .Shapes } else if ends.len() == axes.len() { .Vectors } else if id is .Some(_) && axes.len() > 2 { .Tracks } else { .Points }
+    let run: Vec<f64> = []
+    let values: Vec<f64> = []
+    let now = ""
+    let form: vein.core.Form = .Dot
+    for r in 0..rows.len() {
+        let row = rows[r]
+        let line = if titled { r + 2 } else { r + 1 }
+        let at: Vec<f64> = []
+        for c in axes { at.push(cell(row, c, name, line)?) }
+        match kind {
+            .Points => {
+                m.add(.Dot, at)
+                if measure is .Some(c) { values.push(cell(row, c, name, line)?) }
+            },
+            .Vectors => {
+                for k in 0..axes.len() { at.push(at[k] + cell(row, ends[k], name, line)?) }
+                m.add(.Vector, at)
+            },
+            _ => {
+                // Rows with the same number belong together.
+                let key = if kind == .Tracks { row[id ?? 0].clone() } else { row[column(head, ["index"]) ?? 0].clone() }
+                if key != now && run.len() > 0 {
+                    m.add(form, run)
+                    run.clear()
+                }
+                now = key
+                form = if kind == .Tracks { .Track } else {
+                    match row[kinds ?? 0] {
+                        "line" => .Line,
+                        "path" => .Path,
+                        "polygon" => .Polygon,
+                        "rectangle" => .Rectangle,
+                        "ellipse" => .Ellipse,
+                        other => fail bad("$name, line $line: there is no shape called $other"),
+                    }
+                }
+                run.append_move(move at)
+            },
+        }
+    }
+    if run.len() > 0 { m.add(form, run) }
+    if kind == .Tracks {
+        // Every track gets a color of its own.
+        for i in 0..m.count() {
+            let (a, b) = m.span(i)
+            for _ in a..b { values.push((i * 97 % 256).to_f64()) }
+        }
+    }
+    if values.len() == m.at.len() / m.rank { m.values = move values }
+    let l = vein.core.Layer.marks(name, kind, move m)
+    if named.len() > 0 { l.names = move named }
+    move l
+}
+
+priv fn cell(row: [str], c: u64, name: str, line: u64) -> f64 fails { vein.Bad } {
+    if c >= row.len() { fail bad("$name, line $line: a column is missing") }
+    std.num.parse_f64(row[c]) ?? fail bad("$name, line $line: '${row[c]}' is not a number")
+}
+
+// ── Meshes ──────────────────────────────────────────────────────────────────────────────────
+
+/// Mesh files name x first; napari and vein name it last.
+priv fn obj(text: str) -> vein.core.Marks {
+    let m = vein.core.Marks.new(3)
+    let count: i64 = 0
+    for line in text.split("\n") {
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+        if words.len() < 4 { continue }
+        if words[0] == "v" {
+            for k in [3u64, 2, 1] { m.at.push(std.num.parse_f64(words[k]) catch { _ => 0.0 }) }
+            count += 1
+        }
+        if words[0] != "f" { continue }
+        let ring: Vec<u64> = []
+        for i in 1..words.len() {
+            for number in words[i].split("/") {
+                let n = std.num.parse_i64(number) catch { _ => 0 }
+                // Negative numbers count back from the last vertex.
+                let at = if n < 0 { count + n } else { n - 1 }
+                if at >= 0 && at < count { ring.push(at.to_u64()) }
+                break
+            }
+        }
+        for i in 2..ring.len() { m.faces.append_move([ring[0], ring[i - 1], ring[i]]) }
+    }
+    whole(move m)
+}
+
+priv fn stl(data: [u8]) -> vein.core.Marks fails { vein.Bad } {
+    let m = vein.core.Marks.new(3)
+    let count = if data.len() >= 84 { std.bytes.load_u32_le(data, 80).to_u64() } else { 0 }
+    if count > 0 && data.len() == 84 + count * 50 {
+        for i in 0..count { for v in 0u64..3 { for k in [2u64, 1, 0] {
+            m.at.push(std.f32.from_bits(std.bytes.load_u32_le(data, 84 + i * 50 + 12 + v * 12 + k * 4)).to_f64())
+        } } }
+    } else {
+        for line in std.text.from_utf8_lossy(data).split("\n") {
+            let words: Vec<str> = []
+            for w in line.trim().split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+            if words.len() == 4 && words[0] == "vertex" {
+                for k in [3u64, 2, 1] { m.at.push(std.num.parse_f64(words[k]) ?? fail bad("the STL file has a damaged vertex")) }
+            }
+        }
+    }
+    for i in 0..m.at.len() / 9 * 3 { m.faces.push(i) }
+    whole(move m)
+}
+
+/// Makes all vertices one item.
+priv fn whole(move m: vein.core.Marks) -> vein.core.Marks {
+    if m.at.len() > 0 {
+        m.forms.push(.Mesh)
+        m.starts.push(0)
+        m.ids.push(1)
+        m.next_id = 2
+    }
+    move m
+}

@@ -47,7 +47,7 @@ priv fn ask(session: Option<u16>, path: str, body: Option<str>) -> (Note, Vec<u8
             let url = "http://${n.host}:${n.port}$path"
             let answer = try {
                 let r = if body is .Some(text) { http.ClientRequest.post(url).with_json_body(text) } else { http.ClientRequest.get(url) }
-                http.Client.execute(r.with_bearer(n.token)?.with_max_response_bytes(64 << 20))?
+                http.Client.execute(r.with_bearer(n.token)?.with_max_response_bytes(256 << 20))?
             } catch { _ => continue }
             // Another program, or another vein, has the port now.
             if answer.status == 401 || answer.status == 404 { continue }
@@ -69,6 +69,28 @@ priv fn look(session: Option<u16>, out: Option<str>) needs { std.sys.Host } fail
     std.sys.Fs.write_atomic(path, answer[end + 1..answer.len()]) catch { e => fail Bad.of_io(e, path) }
     let words = std.bytes.to_str(answer[0..end]) catch { _ => "" }
     std.sys.Stdio.write_out("${words}picture: $path\n") catch { e => fail Bad.of_io(e, "standard output") }
+}
+
+/// Writes a layer to a new file.
+pub fn save(session: Option<u16>, layer: Option<str>, out: str) needs { std.sys.Host } fails { Bad } {
+    if out.len() == 0 { fail bad("name the file to write, as in: vein save labels.npy") }
+    if std.sys.Fs.exists(out) catch { _ => false } { fail bad("$out exists already; vein save does not replace files") }
+    let query = "?layer="
+    if layer is .Some(name) { std.url.encode_component(mut query, name) }
+    let (n, start) = ask(session, "/api/save/0$query", .None)?
+    let fd = std.sys.Fs.open(out, .CreateNew) catch { e => fail Bad.of_io(e, out) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let part = move start
+    let i: u64 = 0
+    let size: u64 = 0
+    while part.len() > 0 {
+        std.sys.Fs.write_all(fd, part) catch { e => fail Bad.of_io(e, out) }
+        size += part.len()
+        i += 1
+        let (_, more) = ask(.Some(n.port), "/api/save/$i$query", .None)?
+        part = move more
+    }
+    std.sys.Stdio.write_out("$out: $size bytes\n") catch { e => fail Bad.of_io(e, "standard output") }
 }
 
 /// `--z 5 --colormap=magma`: names and values, which the viewer understands or refuses.

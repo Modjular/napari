@@ -1,8 +1,10 @@
 """Write cli/assets.blood: the page and the compiled viewer as constants.
 
-Blood has no way to embed a file, so ./build.sh runs this after compiling the viewer.
+Blood has no way to embed a file, so ./build.sh runs this after compiling the viewer. The viewer
+is compressed, which it stays on its way to the browser.
 """
 
+import gzip
 from pathlib import Path
 
 here = Path(__file__).resolve().parent.parent
@@ -12,6 +14,7 @@ files = sorted((here / 'web/static').iterdir()) + [here / 'build/vein.wasm']
 def constant(number, path):
     data = path.read_bytes()
     if path.suffix == '.wasm':
+        data = gzip.compress(data, 9, mtime=0)
         body = ''.join(f'\\x{b:02x}' for b in data)
         return f'priv const FILE_{number}: [u8; {len(data)}] = b"{body}"'
     text = data.decode()

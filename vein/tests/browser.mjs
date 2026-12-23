@@ -1,8 +1,9 @@
 // Opens the real binary in headless Chromium and checks what reaches the screen.
 //
-//   node tests/browser.mjs build/vein FOLDER [SCREENSHOT]
+//   node tests/browser.mjs build/vein FOLDER [WORDS]
 //
-// FOLDER holds the images tests/browser_images.py wrote. Needs Playwright with Chromium.
+// FOLDER holds the images tests/browser_images.py wrote. Runs the tests whose name has WORDS in it.
+// Needs Playwright with Chromium.
 
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
@@ -13,7 +14,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
-const [binary, folder, screenshot] = process.argv.slice(2)
+const [binary, folder, only = ''] = process.argv.slice(2)
 
 // The notes of these servers stay away from the viewers of whoever runs the tests.
 const scratch = mkdtempSync(join(tmpdir(), 'vein-'))
@@ -40,6 +41,7 @@ const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--ena
 let failures = 0
 
 async function check(name, args, body, options = {}) {
+  if (!name.includes(only)) return
   const server = await serve(...args.map((a) => (a.startsWith('--') || /^-?\d+$/.test(a) ? a : `${folder}/${a}`)))
   const context = await browser.newContext({ viewport: { width: 1064, height: 700 }, ...options })
   const page = await context.newPage()
@@ -123,7 +125,6 @@ await check('pixels, values and sliders', ['ramp.tif'], async (page) => {
   assert.equal(next.index[0], 3)
   assert.equal(Number(next.value.replace('≈ ', '')), ramp(next.index))
   near(await color(page, 400, 300), Array(3).fill((ramp(next.index) / hi) * 255), 3)
-  if (screenshot) await page.screenshot({ path: screenshot })
 })
 
 await check('zoom, pan and reset', ['ramp.tif'], async (page) => {
@@ -232,6 +233,8 @@ await check('the API needs the token', ['ramp.tif'], async (page, server) => {
 
 /** Compares a screenshot of the canvas with a picture from `vein look`. */
 async function compare(page, server, name) {
+  // The ring around a canvas with the keyboard focus is not part of the picture.
+  await page.evaluate(() => document.activeElement.blur())
   const mine = await page.locator('#view').screenshot()
   const path = join(scratch, `${name}.png`)
   const words = await server.vein('look', '-o', path)
@@ -265,6 +268,125 @@ await check('look sees what the browser shows', ['channels.zarr', 'ramp.tif', 'r
     await settled(page)
     await compare(page, server, name)
   }
+})
+
+await check('every kind of layer looks the same to an agent', ['ramp.tif', 'labels.tif', 'points.npy', 'shapes.csv', 'vectors.npy', 'tracks.csv', 'cone.obj'], async (page, server) => {
+  await settled(page)
+  await compare(page, server, 'kinds')
+  for (const [name, ...words] of [
+    ['squares', '--layer', 'points', '--size', '33.3', '--symbol', 'square', '--width', '3', '--opacity', '0.5', '--colormap', '#40ff40'],
+    ['crosses', '--symbol', 'cross', '--blending', 'additive', '--edge', '#ff0000', '--t', '3'],
+    ['outlines', '--layer', 'shapes', '--filled', 'off', '--width', '6', '--zoom', '210'],
+    ['tail', '--layer', 'tracks', '--tail', '2', '--blending', 'minimum', '--zoom', 'fit'],
+    ['mask', '--layer', 'ramp', '--kind', 'labels'],
+    ['side', '--view', 't,x'],
+  ]) {
+    await server.vein('set', ...words)
+    await settled(page)
+    await compare(page, server, name)
+  }
+})
+
+/** A canvas position on the page. */
+const spot = async (page, x, y) => {
+  const box = await page.locator('#view').boundingBox()
+  return [box.x + x, box.y + y]
+}
+
+/** Drags from one canvas position over others. */
+async function drag(page, [first, ...rest]) {
+  const box = await page.locator('#view').boundingBox()
+  await page.mouse.move(box.x + first[0], box.y + first[1])
+  await page.mouse.down()
+  for (const [x, y] of rest) await page.mouse.move(box.x + x, box.y + y, { steps: 6 })
+  await page.mouse.up()
+  await page.waitForTimeout(200)
+}
+
+await check('painting labels in two browsers', ['labels.tif'], async (page, server) => {
+  const other = await (await browser.newContext({ viewport: { width: 1064, height: 700 } })).newPage()
+  await other.goto(server.url)
+  await settled(page)
+  await settled(other)
+  assert.equal((await probe(page, 200, 200)).value, '5')
+  await page.click('#tools >> text=paint')
+  await set(page, '#label', 9)
+  await set(page, '#size', 40)
+  await drag(page, [[400, 400], [600, 420], [600, 300]])
+  for (const p of [page, other]) {
+    await settled(p)
+    assert.equal((await probe(p, 500, 410)).value, '9')
+    assert.equal((await probe(p, 500, 460)).value, '0')
+  }
+  assert.deepEqual(await color(page, 500, 410), await color(other, 500, 410))
+  await page.mouse.move(5, 5)
+  await compare(page, server, 'painted')
+  // Fill the rectangle, take the label of the stroke, and paint in the other window with it.
+  await other.click('#tools >> text=pick')
+  await other.mouse.click(...(await spot(other, 500, 410)))
+  assert.equal(await other.inputValue('#label'), '9')
+  await other.click('#tools >> text=fill')
+  await other.mouse.click(...(await spot(other, 200, 200)))
+  await settled(page)
+  await page.waitForTimeout(200)
+  assert.equal((await probe(page, 210, 210)).value, '9')
+  await page.keyboard.press('Control+z')
+  await settled(page)
+  await page.waitForTimeout(200)
+  assert.equal((await probe(page, 210, 210)).value, '5')
+  await page.keyboard.press('Control+z')
+  await settled(other)
+  await other.waitForTimeout(200)
+  assert.equal((await probe(other, 500, 410)).value, '0')
+  await page.keyboard.press('Control+Shift+z')
+  await settled(page)
+  await page.click('#tools >> text=erase')
+  await drag(page, [[500, 350], [500, 470]])
+  await settled(other)
+  assert.equal((await probe(other, 500, 410)).value, '0')
+  assert.equal((await probe(other, 440, 408)).value, '9')
+  // What is saved is what is on the screen.
+  const file = join(scratch, 'labels.npy')
+  await server.vein('save', file)
+  const { index } = await probe(page, 440, 408)
+  const raw = readFileSync(file)
+  const at = raw.length - 5 * 600 * 800 * 4 + ((index[0] * 600 + index[1]) * 800 + index[2]) * 4
+  assert.equal(raw.readUInt32LE(at), 9)
+  await other.context().close()
+})
+
+await check('adding, moving and removing points and shapes', ['ramp.tif'], async (page, server) => {
+  await settled(page)
+  await page.click('#new >> text=points')
+  await settled(page)
+  for (const [x, y] of [[300, 200], [500, 200], [400, 400]]) await page.mouse.click(...(await spot(page, x, y)))
+  await settled(page)
+  assert.equal(await page.textContent('#about'), '3 points in 3D')
+  near(await color(page, 300, 200), [255, 255, 255])
+  await page.click('#tools >> text=select')
+  await drag(page, [[300, 200], [340, 260]])
+  near(await color(page, 340, 260), [255, 255, 255])
+  await drag(page, [[450, 150], [550, 250]])
+  await page.keyboard.press('Delete')
+  await settled(page)
+  assert.equal(await page.textContent('#about'), '2 points in 3D')
+  await page.click('#new >> text=shapes')
+  await settled(page)
+  for (const [x, y] of [[200, 300], [350, 320], [280, 500]]) await page.mouse.click(...(await spot(page, x, y)))
+  await page.keyboard.press('Enter')
+  await page.click('#tools >> text=rectangle')
+  await drag(page, [[500, 300], [650, 450]])
+  await settled(page)
+  assert.equal(await page.textContent('#about'), '2 shapes in 3D')
+  await page.keyboard.press('Escape')
+  await page.mouse.move(5, 5)
+  await compare(page, server, 'drawn')
+  const file = join(scratch, 'shapes.csv')
+  await server.vein('save', file, '--layer', 'Shapes')
+  const lines = readFileSync(file, 'utf8').trim().split('\n')
+  assert.equal(lines.length, 1 + 3 + 4)
+  assert.match(lines[4], /^1,rectangle,0,2\.0,/)
+  await assert.rejects(server.vein('save', file), /exists already/)
 })
 
 await check('two browsers and an agent share one view', ['ramp.tif'], async (page, server) => {

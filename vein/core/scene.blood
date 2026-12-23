@@ -53,7 +53,7 @@ pub struct Camera {
 pub struct Canvas { pub wide: f64, pub high: f64, pub ratio: f64 }
 
 @derive(std.Json, Copy, Eq)
-pub enum Kind { Image }
+pub enum Kind { Image, Labels, Points, Shapes, Vectors, Tracks, Surface }
 
 @derive(std.Json, Copy, Eq)
 pub struct Window { pub lo: f64, pub hi: f64 }
@@ -89,10 +89,32 @@ pub struct Layer {
     /// `0xrrggbb`, the color of the colormap `custom`.
     pub tint: u32,
     pub linear: bool,
+    pub marks: Option<Marks>,
+    pub style: Style,
+}
+
+/// How marks look and how labels are painted. Sizes are in data units.
+@derive(std.Json)
+pub struct Style {
+    /// The diameter of points, or of the brush.
+    pub size: f64,
+    /// The width of lines and borders.
+    pub width: f64,
+    /// `0xrrggbb` of borders and outlines.
+    pub edge: u32,
+    pub filled: bool,
+    /// `disc`, `square` or `cross`.
+    pub symbol: str,
+    /// How many steps back tracks reach.
+    pub tail: u64,
+    /// The label the brush paints.
+    pub label: u64,
 }
 
 @derive(std.Json)
 pub struct Raster {
+    /// Which of the server's images holds the pixels, 0 for a layer that starts empty.
+    pub source: u64,
     pub dtype: Dtype,
     /// Samples per pixel: 1, or 3 and 4 for color.
     pub comps: u64,
@@ -101,6 +123,18 @@ pub struct Raster {
 }
 
 pub fn Layer.rank(l: Layer) -> u64 { l.scale.len() }
+
+/// A layer without data.
+pub fn Layer.bare(name: str, kind: Kind, move names: Vec<str>) -> Layer {
+    let rank = names.len()
+    Layer {
+        id: 0, name: name.clone(), kind, about: "", names, scale: Vec.filled<f64>(rank, 1.0), origin: Vec.filled<f64>(rank, 0.0),
+        first: Vec.filled<f64>(rank, 0.0), last: Vec.filled<f64>(rank, 0.0), version: 0, visible: true, opacity: 1.0,
+        blending: "translucent", gamma: 1.0, limits: .None, range: Window { lo: 0.0, hi: 1.0 }, colormap: "gray", tint: 0xffffff,
+        linear: false, raster: .None, marks: .None,
+        style: Style { size: 1.0, width: 1.0, edge: 0xffffff, filled: true, symbol: "disc", tail: 30, label: 1 },
+    }
+}
 
 /// A layer of pixels with napari's default look.
 pub fn Layer.image(name: str, move names: Vec<str>, move raster: Raster) -> Layer {
@@ -113,13 +147,37 @@ pub fn Layer.image(name: str, move names: Vec<str>, move raster: Raster) -> Laye
     let (lo, hi) = raster.dtype.range() ?? (0.0, 1.0)
     let last: Vec<f64> = []
     for n in shape { last.push(n.to_f64() - 1.0) }
-    Layer {
-        id: 0, name: name.clone(), kind: .Image, about: "$about ${raster.dtype.name()}", names,
-        scale: Vec.filled<f64>(shape.len(), 1.0), origin: Vec.filled<f64>(shape.len(), 0.0),
-        first: Vec.filled<f64>(shape.len(), 0.0), last, version: 0, visible: true, opacity: 1.0, blending: "translucent", gamma: 1.0,
-        limits: if raster.dtype == .U8 { .Some(Window { lo: 0.0, hi: 255.0 }) } else { .None }, range: Window { lo, hi },
-        colormap: "gray", tint: 0xffffff, linear: false, raster: .Some(move raster),
-    }
+    let l = Layer.bare(name, .Image, move names)
+    l.about = "$about ${raster.dtype.name()}"
+    l.last = move last
+    l.range = Window { lo, hi }
+    if raster.dtype == .U8 { l.limits = .Some(l.range) }
+    l.raster = .Some(move raster)
+    move l
+}
+
+/// A layer of labels over pixels of a whole number type.
+pub fn Layer.labels(name: str, move names: Vec<str>, move raster: Raster) -> Layer {
+    let l = Layer.image(name, move names, move raster)
+    l.become(.Labels)
+    move l
+}
+
+/// The type the pixels arrive in: labels always as 32 bits, so any label can be painted.
+pub fn Layer.pixel(l: Layer) -> Dtype { if l.kind == .Labels { .U32 } else if l.raster is .Some(r) { r.dtype } else { .F32 } }
+
+/// Whether the pixels could be either numbers or labels.
+pub fn Layer.countable(l: Layer) -> bool { if l.raster is .Some(r) { r.comps == 1 && r.dtype != .F32 } else { false } }
+
+/// Shows an image as labels or labels as an image.
+pub fn Layer.become(mut l: Layer, kind: Kind) {
+    if kind == l.kind || !l.countable() || (kind != .Image && kind != .Labels) { return }
+    l.kind = kind
+    // Lower resolutions of labels are picked, not averaged.
+    l.version += 1
+    l.style.size = 10.0
+    l.opacity = if kind == .Labels { 0.7 } else { 1.0 }
+    l.blending = "translucent"
 }
 
 // ── Building ────────────────────────────────────────────────────────────────────────────────
@@ -155,7 +213,8 @@ pub fn Scene.align(mut s: Scene) {
         let high = std.f64.NEG_INFINITY
         for l in s.layers {
             let own = s.own(l, i, rank) ?? continue
-            if name.len() == 0 { name = l.names[own].clone() }
+            // Some files name their axes and some only count them.
+            if name.len() == 0 || counted(name) { name = l.names[own].clone() }
             step = std.num.min(step, l.scale[own])
             low = std.num.min(low, l.origin[own] + l.first[own] * l.scale[own])
             high = std.num.max(high, l.origin[own] + l.last[own] * l.scale[own])
@@ -184,6 +243,12 @@ pub fn Scene.align(mut s: Scene) {
     }
     s.axes = move axes
     s.solid = s.solid && rank > 2
+}
+
+/// Whether a name is only a number.
+priv fn counted(name: str) -> bool {
+    let _ = std.num.parse_u64(name) catch { _ => return false }
+    true
 }
 
 /// The step closest to `x` on an axis `len` long.

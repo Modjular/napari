@@ -80,6 +80,20 @@ pub fn vein_table(h: u64, stage: u32) -> u32 {
     s.leave(move table)
 }
 
+/// Leaves how a layer of marks looks now: the number of strokes, the strokes and the corners of a
+/// `vein.core.Sketch`. Layer 0 is what the tool is drawing.
+@export("vein_sketch")
+pub fn vein_sketch(h: u64, layer: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return 0 }
+    defer { std.hot.box_put<State>(h, move s) }
+    let vein.core.Sketch { strokes, corners } = s.viewer.sketch(layer.to_u64())
+    let out = Vec<u8>.with_capacity(strokes.len() + corners.len() + 4)
+    out.push_u32_le((strokes.len() / vein.core.STROKE).to_u32())
+    out.append_move(move strokes)
+    out.append_move(move corners)
+    s.leave(move out)
+}
+
 /// Leaves the 256 RGBA colors of a layer.
 @export("vein_colors")
 pub fn vein_colors(h: u64, layer: u32) -> u32 {

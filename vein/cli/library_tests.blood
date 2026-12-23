@@ -5,8 +5,8 @@ test "sixteen bit predictors, byte order and widening are lossless" {
     swap_items(mut b, 2)
     assert b == [2, 1, 4, 3]
     // float16 1.5 becomes float32 1.5.
-    assert to_wire([0x00, 0x3e], .F16) == [0x00, 0x00, 0xc0, 0x3f]
-    assert to_wire([0, 7, 1], .Bool) == [0, 1, 1]
+    assert to_wire([0x00, 0x3e], .F16, false) == [0x00, 0x00, 0xc0, 0x3f]
+    assert to_wire([0, 7, 1], .Bool, false) == [0, 1, 1]
 }
 
 test "halving averages and repeats odd edges" {
@@ -14,6 +14,13 @@ test "halving averages and repeats odd edges" {
     halve([10, 20, 30, 30, 40, 50, 60, 60, 70], 3, 3, 1, .U8, mut out, 0, 2)
     // (10 + 20 + 30 + 40 + 2) / 4, then column 2 twice, then row 2 twice.
     assert out == [25, 40, 60, 70]
+}
+
+test "labels keep their lower half and their exact values" {
+    assert to_wire([5, 1, 0, 0, 0, 0, 0, 0], .I64, true) == [5, 1, 0, 0]
+    let out = Vec.zeroed_u8(4)
+    pick([10, 20, 30, 30, 40, 50, 60, 60, 70], 3, 3, 1, mut out, 0, 2)
+    assert out == [10, 30, 60, 70]
 }
 
 test "halving keeps the sign of small integers" {

@@ -1,0 +1,129 @@
+/// Opening what the command line names: images, point lists, shapes, meshes.
+namespace vein
+
+/// Everything `vein show` opens.
+pub struct Opened { pub lib: Library, pub scene: vein.core.Scene, pub notes: Vec<str> }
+
+/// Opens `paths`, and `masks` as labels. `split` names an axis to show as one layer per channel,
+/// counted as numpy does.
+pub fn open_all(paths: [str], masks: [str], split: Option<i64>, cache_bytes: u64) -> Opened needs { std.sys.Fs } fails { Bad } {
+    let sources: Vec<Source> = []
+    let channels: Vec<Channel> = []
+    let layers: Vec<vein.core.Layer> = []
+    let notes: Vec<str> = []
+    for pass in [false, true] {
+        for path in (if pass { masks } else { paths }) {
+            if !pass && vein.marks.reads(path) {
+                let l = vein.marks.read(path)?
+                notes.push("${l.name}: ${l.about}")
+                layers.push(move l)
+                continue
+            }
+            let found: Vec<Source> = [open_source(path)?]
+            if pass { found[0].labels = true }
+            // OME-NGFF keeps segmentations inside the image they belong to.
+            for inner in vein.zarr.label_images(path) { if (try { open_source(inner)? }) is .Ok(s) {
+                s.labels = true
+                found.push(move s)
+            } }
+            for s in move found {
+                if s.labels && (s.comps > 1 || !(s.sample.size() == 8 || s.sample.wire() != .F32)) { fail bad("$path cannot be labels: it has ${s.sample.name()} pixels") }
+                if s.sample == .F64 && s.labels { fail bad("$path cannot be labels: it has float64 pixels") }
+                if split is .Some(axis) && !s.labels { s.channel_axis = .Some(channel_axis(s, axis, path)?) }
+                notes.push(summary(s))
+                for n in s.notes { notes.push("note: $n") }
+                let each: Vec<Option<u64>> = [.None]
+                if s.channel_axis is .Some(c) {
+                    each.clear()
+                    for i in 0..s.levels[0].shape[c] { each.push(.Some(i)) }
+                }
+                for channel in each {
+                    channels.push(Channel { source: sources.len(), channel })
+                    layers.push(describe(s, channel, channels.len()))
+                }
+                sources.push(move s)
+            }
+        }
+    }
+    let count = sources.len()
+    let title: str = if layers.len() == 1 || paths.len() == 1 && count == 1 { if count == 1 { sources[0].name.clone() } else { layers[0].name.clone() } } else { "${paths.len() + masks.len()} files" }
+    let scene = vein.core.Scene.new(title)
+    // Positions are in pixels of the image they came from, which only that image can tell.
+    let ruler: Option<u64> = .None
+    for i in 0..layers.len() { if ruler is .None && layers[i].raster is .Some(_) { ruler = .Some(i) } }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        if ruler is .Some(r) && l.marks is .Some(_) {
+            let image = layers[r]
+            for k in 1..std.num.min(l.rank(), image.rank()) + 1 {
+                l.scale[l.rank() - k] = image.scale[image.rank() - k]
+                l.origin[l.rank() - k] = image.origin[image.rank() - k]
+            }
+        }
+        let _ = scene.add(move l)
+    }
+    Opened { lib: Library.new(move sources, move channels, cache_bytes)?, scene, notes }
+}
+
+priv fn channel_axis(s: Source, axis: i64, path: str) -> u64 fails { Bad } {
+    let at = if axis < 0 { axis + s.levels[0].shape.len().to_i64() } else { axis }
+    if at < 0 || at >= s.axes.len().to_i64() - 2 { fail bad("--channel-axis $axis does not name a leading axis of $path") }
+    at.to_u64()
+}
+
+/// `name: 3 × 512 × 512 uint16 (c, y, x)`.
+pub fn summary(s: Source) -> str {
+    let axes = ""
+    for i in 0..s.axes.len() { axes.push(if i > 0 { ", ${s.axes[i]}" } else { s.axes[i].clone() }) }
+    if s.comps > 1 { axes.push(", rgb") }
+    "${s.name}: ${dims(s.levels[0].shape)} ${s.sample.name()} ($axes)"
+}
+
+pub fn dims(shape: [u64]) -> str {
+    let out = ""
+    for i in 0..shape.len() {
+        if i > 0 { out.push(" × ") }
+        out.push_u64(shape[i])
+    }
+    move out
+}
+
+/// The layer that shows a source, or one channel of it, in the colors napari would give it.
+priv fn describe(s: Source, channel: Option<u64>, number: u64) -> vein.core.Layer {
+    let drop: Option<u64> = if channel is .Some(_) { s.channel_axis } else { .None }
+    let names: Vec<str> = []
+    let scale: Vec<f64> = []
+    let origin: Vec<f64> = []
+    for i in 0..s.axes.len() {
+        if drop is .Some(d) && d == i { continue }
+        names.push(s.axes[i].clone())
+        scale.push(if s.scale[i] > 0.0 && s.scale[i].is_finite() { s.scale[i] } else { 1.0 })
+        origin.push(if s.translate[i].is_finite() { s.translate[i] } else { 0.0 })
+    }
+    let raster = s.raster(drop)
+    raster.source = number
+    let l = if s.labels { vein.core.Layer.labels(s.name, names, raster) } else { vein.core.Layer.image(s.name, names, raster) }
+    l.scale = scale
+    l.origin = origin
+    let c = channel ?? return move l
+    let count = s.levels[0].shape[drop ?? 0]
+    l.colormap = channel_colormap(c, count)
+    l.blending = "additive"
+    let label = "channel $c"
+    if c < s.channels.len() {
+        let info = s.channels[c]
+        if info.label.len() > 0 { label = info.label.clone() }
+        l.visible = info.active
+        if info.color is .Some(rgb) { l.apply(.Tint { rgb }) }
+        if info.window is .Some((lo, hi)) { l.apply(.Limits { lo, hi }) }
+    }
+    l.name = "$label · ${s.name}"
+    move l
+}
+
+/// napari's choice of colormap for channel `i` of `count`.
+priv fn channel_colormap(i: u64, count: u64) -> str {
+    if count == 1 { return "gray" }
+    if count == 2 { return if i == 0 { "magenta" } else { "green" } }
+    match i % 6 { 0 => "cyan", 1 => "yellow", 2 => "magenta", 3 => "red", 4 => "green", _ => "blue" }
+}

@@ -1,0 +1,114 @@
+/// What people painted on labels: small blocks of full resolution pixels laid over the files,
+/// which stay as they are.
+namespace vein
+
+/// The side of a block along the last two axes.
+priv const SIDE: u64 = 64
+/// A pixel nobody painted.
+priv const BARE: u32 = 0xffffffff
+/// Strokes that can be taken back.
+priv const HISTORY: u64 = 100
+
+/// `lead` numbers the position on all axes before the last two.
+@derive(Copy, Eq, Hash)
+priv struct Block { layer: u64, lead: u64, y: u64, x: u64 }
+
+/// Blocks as they were, by number.
+priv struct Step { layer: u64, blocks: Vec<(u64, Vec<u32>)> }
+
+pub struct Ink {
+    priv at: Map<Block, u64>,
+    priv blocks: Vec<Vec<u32>>,
+    priv past: Vec<Step>,
+    priv future: Vec<Step>,
+    /// The blocks the newest step already holds.
+    priv saved: Set<u64>,
+    /// The block the last pixel was in, since the next one is mostly there too.
+    priv last: Option<(Block, u64)>,
+}
+
+pub fn Ink.new() -> Ink { Ink { at: Map.new(), blocks: [], past: [], future: [], saved: Set.new(), last: .None } }
+
+/// The block and the pixel in it of a position on every axis of a layer.
+priv fn locate(layer: u64, shape: [u64], at: [u64]) -> (Block, u64) {
+    let n = at.len()
+    let lead: u64 = 0
+    for i in 0..n - 2 { lead = lead * shape[i] + at[i] }
+    let (y, x) = (at[n - 2], at[n - 1])
+    (Block { layer, lead, y: y / SIDE, x: x / SIDE }, y % SIDE * SIDE + x % SIDE)
+}
+
+/// Starts a step that [[Ink.undo]] takes back as a whole.
+pub fn Ink.begin(mut k: Ink, layer: u64) {
+    if k.past.len() >= HISTORY { let _ = k.past.remove(0) ?? return }
+    k.past.push(Step { layer, blocks: [] })
+    k.future.clear()
+    k.saved = Set.new()
+}
+
+/// Sets one pixel, given by its full resolution position.
+pub fn Ink.put(mut k: Ink, layer: u64, shape: [u64], at: [u64], value: u32) {
+    let (block, pixel) = locate(layer, shape, at)
+    let known = std.u64.MAX
+    if k.last is .Some((b, i)) && b == block { known = i } else {
+        known = k.at.get(block) ?? std.u64.MAX
+        if known == std.u64.MAX {
+            known = k.blocks.len()
+            k.blocks.push(Vec.filled<u32>(SIDE * SIDE, BARE))
+            let _ = k.at.insert(block, known)
+        }
+        k.last = .Some((block, known))
+        if k.past.len() > 0 && k.saved.insert(known) {
+            let newest = k.past.len() - 1
+            k.past[newest].blocks.push((known, k.blocks[known].clone()))
+        }
+    }
+    k.blocks[known][pixel] = if value == BARE { BARE - 1 } else { value }
+}
+
+/// Takes back the last step made on a layer.
+pub fn Ink.undo(mut k: Ink, layer: u64) { Ink.swap(mut k.past, mut k.future, mut k.blocks, layer); k.settle() }
+
+pub fn Ink.redo(mut k: Ink, layer: u64) { Ink.swap(mut k.future, mut k.past, mut k.blocks, layer); k.settle() }
+
+/// The next stroke is a new step even if it goes on where the last one was.
+priv fn Ink.settle(mut k: Ink) {
+    k.last = .None
+    k.saved = Set.new()
+}
+
+/// Moves the newest step of a layer to the other list and trades its blocks for the present ones.
+priv fn Ink.swap(mut from: Vec<Step>, mut to: Vec<Step>, mut blocks: Vec<Vec<u32>>, layer: u64) {
+    let found: Option<u64> = .None
+    for i in 0..from.len() { if from[i].layer == layer { found = .Some(i) } }
+    let step = from.remove(found ?? return) ?? return
+    for i in 0..step.blocks.len() {
+        let (block, old) = step.blocks[i].clone()
+        step.blocks[i] = (block, blocks[block].clone())
+        blocks[block] = move old
+    }
+    to.push(move step)
+}
+
+/// Lays the paint over a tile of `h` by `w` labels, 32 bits each, whose first pixel is (`top`,
+/// `left`) of a level that shrinks rows by `fy` and columns by `fx`.
+pub fn Ink.cover(k: Ink, layer: u64, shape: [u64], cut: vein.core.Cut, top: u64, left: u64, h: u64, w: u64, fy: f64, fx: f64, mut tile: Vec<u8>) {
+    if k.blocks.len() == 0 { return }
+    let at = cut.at.clone()
+    let here: Option<Block> = .None
+    let block = std.u64.MAX
+    for y in 0..h {
+        at[cut.row] = std.num.min(std.f64.round((top + y).to_f64() * fy).to_u64(), shape[cut.row] - 1)
+        for x in 0..w {
+            at[cut.col] = std.num.min(std.f64.round((left + x).to_f64() * fx).to_u64(), shape[cut.col] - 1)
+            let (b, pixel) = locate(layer, shape, at)
+            if !(here is .Some(old) && old == b) {
+                here = .Some(b)
+                block = k.at.get(b) ?? std.u64.MAX
+            }
+            if block == std.u64.MAX { continue }
+            let value = k.blocks[block][pixel]
+            if value != BARE { tile.put_u32_le((y * w + x) * 4, value) }
+        }
+    }
+}

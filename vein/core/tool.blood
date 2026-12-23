@@ -1,0 +1,384 @@
+/// The pointer's tools. A tool belongs to one window; what it makes are edits everyone gets.
+namespace vein.core
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Tool { Pan, Select, Add, Line, Path, Polygon, Rectangle, Ellipse, Paint, Erase, Fill, Pick }
+
+/// What a tool is in the middle of. Vertices are in data units of the selected layer.
+pub enum Grip {
+    Free,
+    /// Drawing `form`; the last vertex follows the pointer.
+    Drawing { form: Form, at: Vec<f64> },
+    /// Moving the selected items; the pointer was last at `at`.
+    Moving { at: Vec<f64> },
+    /// Stretching a box, in CSS pixels, around what to select.
+    Boxing { x0: f64, y0: f64, x1: f64, y1: f64 },
+    /// Painting labels; the brush was last at row `y` and column `x` of the data.
+    Painting { y: f64, x: f64 },
+}
+
+pub fn Viewer.use_tool(mut v: Viewer, tool: Tool) {
+    v.cancel()
+    v.tool = tool
+}
+
+pub fn Viewer.cancel(mut v: Viewer) {
+    v.grip = .Free
+    v.changed = true
+}
+
+/// Adds an empty layer that covers the same axes as the others and measures like the first image.
+pub fn Viewer.start_layer(mut v: Viewer, kind: Kind) {
+    let s = v.replica.scene
+    if kind != .Points && kind != .Shapes && kind != .Labels { return }
+    let names: Vec<str> = []
+    for a in s.axes { names.push(a.name.clone()) }
+    if names.len() < 2 { names = ["y", "x"] }
+    let shape: Vec<u64> = []
+    for i in 0..names.len() { shape.push(if i < s.axes.len() { s.axes[i].len } else { 512 }) }
+    let l = if kind == .Labels { Layer.labels("Labels", names.clone(), Raster { source: 0, dtype: .U32, comps: 1, levels: [shape] }) } else { Layer.marks(if kind == .Shapes { "Shapes" } else { "Points" }, kind, Marks.new(names.len())) }
+    for i in 0..names.len() { if i < s.axes.len() {
+        l.scale[i] = s.axes[i].step
+        l.origin[i] = s.axes[i].origin
+    } }
+    l.names = move names
+    v.make(.Insert { layer: move l })
+    v.use_tool(match kind {
+        .Shapes => .Polygon,
+        .Labels => .Paint,
+        _ => .Add,
+    })
+}
+
+/// The selected layer's place in the list if it is made of marks and the view is flat.
+priv fn Viewer.board(v: Viewer) -> Option<u64> {
+    let s = v.replica.scene
+    if s.solid { return .None }
+    let i = s.find(s.selected) ?? return .None
+    if s.layers[i].marks is .Some(_) { .Some(i) } else { .None }
+}
+
+/// The position under the pointer in a layer's own data units; sliders give the other axes.
+priv fn Viewer.under(v: Viewer, i: u64, x: f64, y: f64) -> Vec<f64> {
+    let s = v.replica.scene
+    let l = s.layers[i]
+    let (row, col) = s.across()
+    let (wy, wx) = s.eye(v.canvas).world(v.canvas, x, y)
+    let out: Vec<f64> = []
+    for k in 0..l.rank() {
+        let axis = s.axes.len() - l.rank() + k
+        let world = if axis == row { wy } else if axis == col { wx } else { s.axes[axis].origin + s.axes[axis].at.to_f64() * s.axes[axis].step }
+        let at = (world - l.origin[k]) / l.scale[k]
+        // Whole numbers on the sliders, and no more digits than a pixel of the screen needs.
+        out.push(if axis == row || axis == col { std.f64.round(at * 1000.0) / 1000.0 } else { std.f64.round(at) })
+    }
+    move out
+}
+
+priv fn Tool.form(t: Tool) -> Option<Form> {
+    match t {
+        .Line => .Some(.Line),
+        .Path => .Some(.Path),
+        .Polygon => .Some(.Polygon),
+        .Rectangle => .Some(.Rectangle),
+        .Ellipse => .Some(.Ellipse),
+        _ => .None,
+    }
+}
+
+pub fn Viewer.press(mut v: Viewer, x: f64, y: f64, more: bool) {
+    if v.sheet_under() is .Some(i) { return v.press_labels(i, x, y) }
+    let i = v.board() ?? return
+    let here = v.under(i, x, y)
+    let layer = v.replica.scene.layers[i].id
+    v.changed = true
+    if v.tool == .Add { return v.make(.Draw { layer, form: .Dot, at: here }) }
+    if v.tool == .Select {
+        let hit = v.hit(i, x, y)
+        let chosen: Vec<u64> = if v.replica.scene.layers[i].marks is .Some(m) { m.chosen.clone() } else { [] }
+        let id = hit ?? {
+            if !more { v.make(.Choose { layer, items: [] }) }
+            v.grip = .Boxing { x0: x, y0: y, x1: x, y1: y }
+            return
+        }
+        let had = chosen.contains(id)
+        if more {
+            if had { chosen.retain { c => c != id } } else { chosen.push(id) }
+            return v.make(.Choose { layer, items: chosen })
+        }
+        if !had { v.make(.Choose { layer, items: [id] }) }
+        v.grip = .Moving { at: here }
+        return
+    }
+    let form = v.tool.form() ?? return
+    match v.grip {
+        .Drawing { at, .. } => {
+            // Fixes the vertex under the pointer and starts the next.
+            let grown = at.clone()
+            grown.append_move(move here)
+            v.grip = .Drawing { form, at: grown }
+        },
+        _ => {
+            let twice = here.clone()
+            twice.append_move(move here)
+            v.grip = .Drawing { form, at: twice }
+        },
+    }
+}
+
+pub fn Viewer.drag(mut v: Viewer, x: f64, y: f64) {
+    if v.grip is .Free { return }
+    if v.grip is .Painting { y: from_y, x: from_x } {
+        let i = v.sheet_under() ?? return v.cancel()
+        return v.brush(i, x, y, .Some((from_y, from_x)))
+    }
+    let i = v.board() ?? return v.cancel()
+    let here = v.under(i, x, y)
+    let layer = v.replica.scene.layers[i].id
+    v.changed = true
+    match std.mem.replace(mut v.grip, .Free) {
+        .Free | .Painting { .. } => {},
+        .Drawing { form, at } => {
+            let kept = at[0..at.len() - here.len()].to_vec()
+            kept.append_move(move here)
+            v.grip = .Drawing { form, at: kept }
+        },
+        .Moving { at } => {
+            let by: Vec<f64> = []
+            for k in 0..here.len() { by.push(here[k] - at[k]) }
+            if v.replica.scene.layers[i].marks is .Some(m) { v.make(.Shift { layer, items: m.chosen.clone(), by }) }
+            v.grip = .Moving { at: here }
+        },
+        .Boxing { x0, y0, .. } => v.grip = .Boxing { x0, y0, x1: x, y1: y },
+    }
+}
+
+pub fn Viewer.release(mut v: Viewer, x: f64, y: f64) {
+    if v.grip is .Free { return }
+    v.drag(x, y)
+    match v.grip {
+        .Free => {},
+        .Moving { .. } | .Painting { .. } => v.cancel(),
+        .Boxing { x0, y0, x1, y1 } => {
+            let i = v.board() ?? return v.cancel()
+            let found = v.inside(i, std.num.min(x0, x1), std.num.min(y0, y1), std.num.max(x0, x1), std.num.max(y0, y1))
+            if found.len() > 0 { v.make(.Choose { layer: v.replica.scene.layers[i].id, items: found }) }
+            v.cancel()
+        },
+        .Drawing { form, .. } => if form == .Line || form == .Rectangle || form == .Ellipse { v.finish() },
+    }
+}
+
+/// The selected layer's place in the list if it is made of labels and the view is flat.
+priv fn Viewer.sheet_under(v: Viewer) -> Option<u64> {
+    let s = v.replica.scene
+    let i = s.find(s.selected) ?? return .None
+    if s.layers[i].kind == .Labels && !s.solid { .Some(i) } else { .None }
+}
+
+priv fn Viewer.press_labels(mut v: Viewer, i: u64, x: f64, y: f64) {
+    let here = v.under(i, x, y)
+    let s = v.replica.scene
+    let l = s.layers[i]
+    let layer = l.id
+    let cut = s.cut(l, v.shown) ?? return
+    let (py, px) = (std.f64.round(here[cut.row]), std.f64.round(here[cut.col]))
+    match v.tool {
+        .Paint | .Erase => v.brush(i, x, y, .None),
+        .Fill => {
+            if py < 0.0 || px < 0.0 || py > l.last[cut.row] || px > l.last[cut.col] { return }
+            let value = l.style.label
+            v.make(.Fill { layer, row: cut.row, col: cut.col, at: cut.at.clone(), y: py.to_u64(), x: px.to_u64(), value })
+        },
+        _ => {},
+    }
+}
+
+/// Paints from the last position, if any, to the one under the pointer.
+priv fn Viewer.brush(mut v: Viewer, i: u64, x: f64, y: f64, from: Option<(f64, f64)>) {
+    let here = v.under(i, x, y)
+    let s = v.replica.scene
+    let l = s.layers[i]
+    let cut = s.cut(l, v.shown) ?? return
+    let (py, px) = (here[cut.row], here[cut.col])
+    let path: Vec<f64> = if from is .Some((a, b)) { [a, b, py, px] } else { [py, px] }
+    let stroke = Stroke {
+        row: cut.row, col: cut.col, at: cut.at.clone(), path, radius: l.style.size * 0.5,
+        value: if v.tool == .Erase { 0 } else { l.style.label }, first: from is .None,
+    }
+    v.grip = .Painting { y: py, x: px }
+    v.make(.Paint { layer: l.id, stroke })
+}
+
+/// Turns the draft into an item.
+pub fn Viewer.finish(mut v: Viewer) {
+    let i = v.board() ?? return v.cancel()
+    let rank = v.replica.scene.layers[i].rank()
+    let layer = v.replica.scene.layers[i].id
+    if std.mem.replace(mut v.grip, .Free) is .Drawing { form, at } {
+        // A double click leaves the same vertex twice.
+        while at.len() >= rank * 2 && at[at.len() - rank * 2..at.len() - rank] == at[at.len() - rank..at.len()] { at.truncate(at.len() - rank) }
+        let boxed = form == .Rectangle || form == .Ellipse
+        if boxed && at.len() == rank * 2 { at = v.corners(i, at) }
+        if form.fits(at.len() / rank) { v.make(.Draw { layer, form, at }) }
+    }
+    v.cancel()
+}
+
+/// The four corners of the box between two opposite ones, along the axes on screen.
+priv fn Viewer.corners(v: Viewer, i: u64, two: [f64]) -> Vec<f64> {
+    let s = v.replica.scene
+    let rank = s.layers[i].rank()
+    let (_, col) = s.across()
+    let own = s.own(s.layers[i], col, s.axes.len()) ?? 0
+    let out: Vec<f64> = []
+    for (rows, cols) in [(0u64, 0u64), (0, 1), (1, 1), (1, 0)] {
+        for k in 0..rank { out.push(two[(if k == own { cols } else { rows }) * rank + k]) }
+    }
+    move out
+}
+
+/// What the tool is drawing, as a sketch.
+pub fn Viewer.draft(v: Viewer) -> Sketch {
+    if v.sheet_under() is .Some(i) { return v.brush_ring(i) }
+    let i = v.board() ?? return Sketch { strokes: [], corners: [] }
+    let s = v.replica.scene
+    let l = Layer.marks("", .Shapes, Marks.new(s.layers[i].rank()))
+    l.scale = s.layers[i].scale.clone()
+    l.origin = s.layers[i].origin.clone()
+    // Two pixels wide at any zoom.
+    l.style.width = 2.0 / (s.eye(v.canvas).zoom * l.scale[l.rank() - 1])
+    l.style.edge = 0x00ffff
+    l.style.filled = false
+    let marks = Marks.new(l.rank())
+    match v.grip {
+        .Drawing { form, at } => {
+            if form == .Rectangle || form == .Ellipse { marks.add(form, v.corners(i, at)) } else { marks.add(.Path, at) }
+        },
+        .Boxing { x0, y0, x1, y1 } => {
+            let two = v.under(i, x0, y0)
+            two.append_move(v.under(i, x1, y1))
+            marks.add(.Rectangle, v.corners(i, two))
+        },
+        _ => {},
+    }
+    l.marks = .Some(move marks)
+    s.sketch(l, v.shown, v.canvas)
+}
+
+/// Whether the tool shows something of its own.
+pub fn Viewer.drafting(v: Viewer) -> bool {
+    if v.tool == .Paint || v.tool == .Erase { return v.sheet_under() is .Some(_) && v.replica.scene.pointer.len() > 0 }
+    !(v.grip is .Free)
+}
+
+/// The outline of the brush around the pointer.
+priv fn Viewer.brush_ring(v: Viewer, i: u64) -> Sketch {
+    let s = v.replica.scene
+    let l = s.layers[i]
+    let m = Marks.new(l.rank())
+    if s.pointer.len() == s.axes.len() {
+        let skip = s.axes.len() - l.rank()
+        let at: Vec<f64> = []
+        for k in 0..l.rank() { at.push((s.pointer[skip + k] - l.origin[k]) / l.scale[k]) }
+        m.add(.Dot, at)
+    }
+    let ring = Layer.marks("", .Points, move m)
+    ring.scale = l.scale.clone()
+    ring.origin = l.origin.clone()
+    ring.style.size = l.style.size
+    ring.style.width = 1.5 / (s.eye(v.canvas).zoom * l.scale[l.rank() - 1])
+    ring.style.edge = 0xffffff
+    ring.style.filled = false
+    s.sketch(ring, v.shown, v.canvas)
+}
+
+// ── Finding marks ───────────────────────────────────────────────────────────────────────────
+
+/// The topmost item of layer `i` under a position in CSS pixels.
+priv fn Viewer.hit(v: Viewer, i: u64, x: f64, y: f64) -> Option<u64> {
+    let s = v.replica.scene
+    let l = s.layers[i]
+    let m = l.marks ?? return .None
+    let p = s.pen(l, v.shown, v.canvas)
+    let (px, py) = (x * v.canvas.ratio, y * v.canvas.ratio)
+    let unit = p.lens.dense * l.scale[l.rank() - 1]
+    let slack = std.num.max(l.style.width * unit * 0.5, 4.0 * v.canvas.ratio)
+    for back in 0..m.count() {
+        let k = m.count() - 1 - back
+        let (a, b) = m.span(k)
+        if m.forms[k] == .Mesh || !p.whole(m, a, if m.forms[k] == .Track || m.forms[k] == .Vector { a + 1 } else { b }) { continue }
+        if m.forms[k] == .Dot {
+            let spot = p.place(l, m, a)
+            let (dx, dy) = (spot.x - px, spot.y - py)
+            let reach = std.num.max(l.style.size * unit * 0.5, slack)
+            if dx * dx + dy * dy <= reach * reach { return .Some(m.ids[k]) }
+            continue
+        }
+        let ends = if m.forms[k].solid() { b } else { b - 1 }
+        for e in a..ends {
+            if gap(px, py, p.place(l, m, e), p.place(l, m, if e + 1 < b { e + 1 } else { a })) <= slack { return .Some(m.ids[k]) }
+        }
+        if m.forms[k].solid() && l.style.filled && surrounds(p, l, m, a, b, px, py) { return .Some(m.ids[k]) }
+    }
+    .None
+}
+
+/// The distance from a point to a line between two spots.
+priv fn gap(x: f64, y: f64, a: Spot3, b: Spot3) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let long = dx * dx + dy * dy
+    let t = if long > 0.0 { std.num.clamp(((x - a.x) * dx + (y - a.y) * dy) / long, 0.0, 1.0) } else { 0.0 }
+    let (ex, ey) = (a.x + t * dx - x, a.y + t * dy - y)
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+/// Whether a point is inside the outline through vertices `a..b`.
+priv fn surrounds(p: Pen, l: Layer, m: Marks, a: u64, b: u64, x: f64, y: f64) -> bool {
+    let odd = false
+    for k in a..b {
+        let (u, w) = (p.place(l, m, k), p.place(l, m, if k + 1 < b { k + 1 } else { a }))
+        if (u.y > y) != (w.y > y) && x < (w.x - u.x) * (y - u.y) / (w.y - u.y) + u.x { odd = !odd }
+    }
+    odd
+}
+
+/// The items of layer `i` entirely inside a box in CSS pixels.
+priv fn Viewer.inside(v: Viewer, i: u64, x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<u64> {
+    let s = v.replica.scene
+    let l = s.layers[i]
+    let m = l.marks ?? return []
+    let p = s.pen(l, v.shown, v.canvas)
+    let k = v.canvas.ratio
+    let out: Vec<u64> = []
+    for n in 0..m.count() {
+        let (a, b) = m.span(n)
+        if !p.whole(m, a, b) { continue }
+        let all = true
+        for e in a..b {
+            let spot = p.place(l, m, e)
+            if spot.x < x0 * k || spot.x > x1 * k || spot.y < y0 * k || spot.y > y1 * k { all = false }
+        }
+        if all { out.push(m.ids[n]) }
+    }
+    move out
+}
+
+/// Names the position under the pointer in a layer of marks, and the item there.
+pub fn Viewer.probe_marks(v: Viewer, l: Layer) -> Option<Probe> {
+    let s = v.replica.scene
+    if s.solid { return .None }
+    let i = s.find(l.id) ?? return .None
+    let (row, col) = s.across()
+    let eye = s.eye(v.canvas)
+    let half_wide = v.canvas.wide / v.canvas.ratio * 0.5
+    let half_high = v.canvas.high / v.canvas.ratio * 0.5
+    let x = (s.pointer[col] - eye.x) * eye.zoom + half_wide
+    let y = (s.pointer[row] - eye.y) * eye.zoom + half_high
+    let here = v.under(i, x, y)
+    let place = ""
+    for k in 0..here.len() { place.push(if k > 0 { ", ${brief(here[k])}" } else { brief(here[k]) }) }
+    let hit = v.hit(i, x, y)
+    let value = if hit is .Some(id) { "item $id" } else { "" }
+    .Some(Probe { label: "${l.name} [$place]", stage: 0, slot: .None, y: 0, x: 0, w: 0, mean: false, value })
+}

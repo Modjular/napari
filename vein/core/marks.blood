@@ -1,0 +1,253 @@
+/// Layers made of positions instead of pixels: points, shapes, vectors, tracks and surfaces are
+/// all lists of items, and an item is a form and a run of vertices.
+namespace vein.core
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Form {
+    Dot,
+    /// Two vertices: the start and the end.
+    Line,
+    Vector,
+    Path,
+    Polygon,
+    /// Four corners in order, as napari stores rectangles and ellipses.
+    Rectangle,
+    Ellipse,
+    /// Vertices in order of time, which is the first axis.
+    Track,
+    Mesh,
+}
+
+/// Items are columns, which keeps a hundred thousand points small.
+@derive(std.Json)
+pub struct Marks {
+    /// Numbers per vertex.
+    pub rank: u64,
+    /// All vertices in data units, one after the other.
+    pub at: Vec<f64>,
+    pub forms: Vec<Form>,
+    /// The first vertex of every item.
+    pub starts: Vec<u64>,
+    /// Names items for good while others come and go.
+    pub ids: Vec<u64>,
+    pub next_id: u64,
+    /// Triangles that fill polygons and meshes, three vertices each.
+    pub faces: Vec<u64>,
+    /// One number per vertex for the colormap, or none at all.
+    pub values: Vec<f64>,
+    /// The ids of selected items.
+    pub chosen: Vec<u64>,
+}
+
+pub fn Marks.new(rank: u64) -> Marks {
+    Marks { rank, at: [], forms: [], starts: [], ids: [], next_id: 1, faces: [], values: [], chosen: [] }
+}
+
+pub fn Marks.count(m: Marks) -> u64 { m.forms.len() }
+
+/// The vertices of item `i`: the first and the one after the last.
+pub fn Marks.span(m: Marks, i: u64) -> (u64, u64) {
+    (m.starts[i], if i + 1 < m.starts.len() { m.starts[i + 1] } else { m.at.len() / std.num.max(m.rank, 1) })
+}
+
+pub fn Form.fits(f: Form, count: u64) -> bool {
+    match f {
+        .Dot => count == 1,
+        .Line | .Vector => count == 2,
+        .Rectangle | .Ellipse => count == 4,
+        .Path => count >= 2,
+        .Polygon | .Mesh => count >= 3,
+        .Track => count >= 1,
+    }
+}
+
+/// Whether the inside is part of it.
+pub fn Form.solid(f: Form) -> bool { f == .Polygon || f == .Rectangle || f == .Ellipse || f == .Mesh }
+
+/// Adds an item. Ignores one whose vertices do not make its form.
+pub fn Marks.add(mut m: Marks, form: Form, at: [f64]) {
+    if m.rank == 0 || at.len() % m.rank != 0 || !form.fits(at.len() / m.rank) { return }
+    for x in at { if !x.is_finite() { return } }
+    let first = m.at.len() / m.rank
+    if m.values.len() > 0 { for _ in 0..at.len() / m.rank { m.values.push(0.0) } }
+    m.at.append_move(at.to_vec())
+    m.forms.push(form)
+    m.starts.push(first)
+    m.ids.push(m.next_id)
+    m.next_id += 1
+    if form == .Rectangle { m.faces.append_copy([first, first + 1, first + 2, first, first + 2, first + 3]) }
+    if form == .Polygon { m.triangulate(first, at.len() / m.rank) }
+}
+
+/// Removes items and packs the rest.
+pub fn Marks.drop(mut m: Marks, ids: [u64]) {
+    let gone: Set<u64> = Set.new()
+    for id in ids { let _ = gone.insert(id) }
+    let out = Marks.new(m.rank)
+    out.next_id = m.next_id
+    let moved = Vec.filled<u64>(m.at.len() / std.num.max(m.rank, 1), std.u64.MAX)
+    for i in 0..m.count() {
+        if gone.contains(m.ids[i]) { continue }
+        let (a, b) = m.span(i)
+        out.forms.push(m.forms[i])
+        out.ids.push(m.ids[i])
+        out.starts.push(out.at.len() / m.rank)
+        for k in a..b {
+            moved[k] = out.at.len() / m.rank
+            out.at.append_move(m.at[k * m.rank..(k + 1) * m.rank].to_vec())
+            if m.values.len() > 0 { out.values.push(m.values[k]) }
+        }
+    }
+    for f in 0..m.faces.len() / 3 {
+        if moved[m.faces[f * 3]] == std.u64.MAX { continue }
+        for c in 0u64..3 { out.faces.push(moved[m.faces[f * 3 + c]]) }
+    }
+    for id in m.chosen { if !gone.contains(id) { out.chosen.push(id) } }
+    m = move out
+}
+
+/// Moves items by `by`, in data units.
+pub fn Marks.shift(mut m: Marks, ids: [u64], by: [f64]) {
+    if by.len() != m.rank { return }
+    for x in by { if !x.is_finite() { return } }
+    let moving: Set<u64> = Set.new()
+    for id in ids { let _ = moving.insert(id) }
+    for i in 0..m.count() {
+        if !moving.contains(m.ids[i]) { continue }
+        let (a, b) = m.span(i)
+        for k in a..b { for c in 0..m.rank { m.at[k * m.rank + c] = m.at[k * m.rank + c] + by[c] } }
+    }
+}
+
+/// The corners of the box around everything, on whole numbers.
+pub fn Marks.bounds(m: Marks) -> (Vec<f64>, Vec<f64>) {
+    let low = Vec.filled<f64>(m.rank, std.f64.INFINITY)
+    let high = Vec.filled<f64>(m.rank, std.f64.NEG_INFINITY)
+    for k in 0..m.at.len() {
+        let c = k % m.rank
+        low[c] = std.num.min(low[c], std.f64.floor(m.at[k]))
+        high[c] = std.num.max(high[c], std.f64.ceil(m.at[k]))
+    }
+    if m.at.len() == 0 { for c in 0..m.rank {
+        low[c] = 0.0
+        high[c] = 0.0
+    } }
+    (low, high)
+}
+
+/// Fills a polygon by cutting off one ear after the other, on the two axes it spans most.
+priv fn Marks.triangulate(mut m: Marks, first: u64, count: u64) {
+    let wide = Vec.filled<f64>(m.rank, 0.0)
+    for c in 0..m.rank {
+        let low = std.f64.INFINITY
+        let high = std.f64.NEG_INFINITY
+        for k in first..first + count {
+            low = std.num.min(low, m.at[k * m.rank + c])
+            high = std.num.max(high, m.at[k * m.rank + c])
+        }
+        wide[c] = high - low
+    }
+    let u: u64 = 0
+    for c in 0..m.rank { if wide[c] > wide[u] { u = c } }
+    let v: u64 = if u == 0 { m.rank - 1 } else { 0 }
+    for c in 0..m.rank { if c != u && wide[c] > wide[v] { v = c } }
+    let left: Vec<u64> = []
+    for k in first..first + count { left.push(k) }
+    let area: f64 = 0.0
+    for i in 0..count { area += cross(m.at[left[i] * m.rank + u], m.at[left[i] * m.rank + v], m.at[left[(i + 1) % count] * m.rank + u], m.at[left[(i + 1) % count] * m.rank + v]) }
+    let turn: f64 = if area < 0.0 { -1.0 } else { 1.0 }
+    while left.len() > 3 {
+        let n = left.len()
+        let ear = n
+        for i in 0..n {
+            let (a, b, c) = (left[(i + n - 1) % n], left[i], left[(i + 1) % n])
+            if m.side(a, b, c, u, v) * turn <= 0.0 { continue }
+            let free = true
+            for p in left {
+                if p == a || p == b || p == c { continue }
+                if m.side(a, b, p, u, v) * turn >= 0.0 && m.side(b, c, p, u, v) * turn >= 0.0 && m.side(c, a, p, u, v) * turn >= 0.0 { free = false }
+            }
+            if free {
+                ear = i
+                break
+            }
+        }
+        // A polygon that crosses itself may run out of ears; any corner will do then.
+        if ear == n { ear = 0 }
+        m.faces.append_copy([left[(ear + n - 1) % n], left[ear], left[(ear + 1) % n]])
+        let _ = left.remove(ear) ?? 0
+    }
+    m.faces.append_copy([left[0], left[1], left[2]])
+}
+
+priv fn cross(ax: f64, ay: f64, bx: f64, by: f64) -> f64 { ax * by - ay * bx }
+
+/// On which side of the line from `a` to `b` vertex `c` lies.
+priv fn Marks.side(m: Marks, a: u64, b: u64, c: u64, u: u64, v: u64) -> f64 {
+    let (x, y) = (m.at[a * m.rank + u], m.at[a * m.rank + v])
+    cross(m.at[b * m.rank + u] - x, m.at[b * m.rank + v] - y, m.at[c * m.rank + u] - x, m.at[c * m.rank + v] - y)
+}
+
+// ── Layers ──────────────────────────────────────────────────────────────────────────────────
+
+/// A layer of marks with napari's default look for its kind.
+pub fn Layer.marks(name: str, kind: Kind, move marks: Marks) -> Layer {
+    let rank = marks.rank
+    let names: Vec<str> = []
+    for i in 0..rank { names.push(if i + 2 == rank { "y" } else if i + 1 == rank { "x" } else { "$i" }) }
+    let l = Layer.bare(name, kind, move names)
+    l.colormap = "custom"
+    l.range = Window { lo: 0.0, hi: 1.0 }
+    match kind {
+        .Points => {
+            l.style.size = 10.0
+            l.style.width = 0.5
+            l.style.edge = 0x696969
+        },
+        .Shapes => {
+            l.opacity = 0.7
+            l.style.edge = 0x696969
+        },
+        .Vectors => l.tint = 0xff0000,
+        .Tracks => {
+            l.colormap = "turbo"
+            l.style.width = 2.0
+        },
+        _ => {},
+    }
+    if marks.values.len() > 0 {
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for x in marks.values {
+            if !x.is_finite() { continue }
+            lo = std.num.min(lo, x)
+            hi = std.num.max(hi, x)
+        }
+        if lo <= hi {
+            l.range = Window { lo, hi: if hi > lo { hi } else { lo + 1.0 } }
+            if l.colormap == "custom" { l.colormap = if kind == .Surface { "gray" } else { "viridis" } }
+        }
+    }
+    l.limits = .Some(l.range)
+    l.marks = .Some(move marks)
+    l.measure()
+    move l
+}
+
+/// Brings the size and the description in step with the marks.
+pub fn Layer.measure(mut l: Layer) {
+    let .Some(m) = l.marks else { return }
+    let (first, last) = m.bounds()
+    let n = m.count()
+    let many: str = if n == 1 { "" } else { "s" }
+    l.about = match l.kind {
+        .Points => "$n point$many",
+        .Shapes => "$n shape$many",
+        .Vectors => "$n vector$many",
+        .Tracks => "$n track$many",
+        _ => "${m.at.len() / m.rank} vertices, ${m.faces.len() / 3} triangles",
+    }
+    if m.rank != 2 { l.about.push(" in ${m.rank}D") }
+    l.first = move first
+    l.last = move last
+}

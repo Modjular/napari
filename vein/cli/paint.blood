@@ -10,7 +10,7 @@ priv struct Shelf { stage: u64, sheet: vein.core.Sheet, tiles: Vec<Vec<u8>> }
 
 /// Draws what somebody at the shared window sees.
 pub fn Session.look(s: Session) -> Picture needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
-    for l in s.now().scene.layers { if l.visible && l.raster is .Some(_) { s.fit_contrast(l.id, false)? } }
+    for l in s.now().scene.layers { if l.visible && l.raster is .Some(_) && l.kind == .Image { s.fit_contrast(l.id, false)? } }
     let v = vein.core.Viewer.new(s.now().scene.clone())
     let frame = v.frame(0.0)
     let shelves: Vec<Shelf> = []
@@ -21,7 +21,7 @@ pub fn Session.look(s: Session) -> Picture needs { http.SseHub, std.sys.Fs, std.
     while frame.busy && frame.loads.len() > 0 {
         for want in frame.loads {
             let at = place_of(shelves, want.stage) ?? continue
-            let tile = try { s.lib.tile(s.lib.plane(want.layer, want.row, want.col, want.index)?, want.level, want.ty, want.tx)? }
+            let tile = try { s.tile(want.layer, vein.core.Cut { row: want.row, col: want.col, at: want.index.clone() }, want.level, want.ty, want.tx)? }
             let ok = tile is .Ok(_)
             if move tile is .Ok(t) { shelves[at].tiles[want.slot] = move t.bytes }
             v.loaded(want.id, ok)
@@ -32,7 +32,12 @@ pub fn Session.look(s: Session) -> Picture needs { http.SseHub, std.sys.Fs, std.
     let out = Vec.zeroed_u8(w * h * 4)
     for i in 0..w * h { out[i * 4 + 3] = 255 }
     for i in 0..frame.draws.len() {
-        let d = frame.draws[i]
+        if frame.draws[i] is .Marks { layer, opacity, blending, .. } {
+            let film = Film.new(w, h)
+            film.draw(v.sketch(layer), false)
+            film.lay(opacity, blending, mut out)
+        }
+        let .Tiles { draw: d } = frame.draws[i] else { continue }
         let at = place_of(shelves, d.stage) ?? continue
         let n = v.replica.scene.find(d.layer) ?? continue
         let table = if v.stage(d.stage) is .Some(t) { v.stages[t].page_table().to_vec() } else { continue }
@@ -50,6 +55,7 @@ priv fn place_of(shelves: [Shelf], stage: u64) -> Option<u64> {
 
 /// The value under the pointer, as the status bar shows it.
 priv fn reading(p: vein.core.Probe, shelves: [Shelf]) -> str {
+    if p.value.len() > 0 { return ": ${p.value}" }
     let slot = p.slot ?? return ""
     let at = place_of(shelves, p.stage) ?? return ""
     let comps = shelves[at].sheet.comps
@@ -120,6 +126,12 @@ priv fn Brush.at(b: Brush, fy: f64, fx: f64) -> Option<[f64; 4]> {
     let v = found ?? return .None
     if v[0] != v[0] { return .None }
     let comps = b.shelf.sheet.comps
+    if b.d.labels {
+        let n = v[0].to_u64()
+        if n == 0 { return .None }
+        let i = ((n - 1) % 255 + 1) * 4
+        return .Some([b.colors[i].to_f64() / 255.0, b.colors[i + 1].to_f64() / 255.0, b.colors[i + 2].to_f64() / 255.0, b.d.opacity])
+    }
     let ink: [f64; 4] = [0.0, 0.0, 0.0, b.d.opacity]
     for c in 0..std.num.min(comps, 3) {
         let t = std.num.clamp((v[c] - b.d.lo) / std.num.max(b.d.hi - b.d.lo, 1.0e-30), 0.0, 1.0)

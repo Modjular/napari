@@ -1,0 +1,105 @@
+/// Turning layers into files. A file comes in parts, so a large volume never sits in memory at
+/// once; the parts after the last are empty.
+namespace vein
+
+/// Rows of labels in one part.
+priv const BAND: u64 = 512
+
+/// Part `n` of the file for a layer.
+pub fn Session.part(s: Session, layer: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    let scene = s.now().scene
+    let l = scene.layers[scene.find(layer) ?? fail bad("no such layer")]
+    if l.marks is .Some(m) {
+        if n > 0 { return [] }
+        let text: [u8] = if l.kind == .Surface { mesh(m) } else { table(l.kind, m) }
+        return text.to_vec()
+    }
+    let .Some(r) = l.raster else { return [] }
+    if l.kind != .Labels { fail bad("${l.name} is an image, which vein does not change; save works on labels and positions") }
+    // Every band of rows of every slice, in order.
+    let shape = r.levels[0]
+    let rank = shape.len()
+    let (high, wide) = (shape[rank - 2], shape[rank - 1])
+    let bands = (high + BAND - 1) / BAND
+    let at = Vec.filled<u64>(rank, 0)
+    let slice = n / bands
+    for i in 2..rank {
+        at[rank - 1 - i] = slice % shape[rank - 1 - i]
+        slice = slice / shape[rank - 1 - i]
+    }
+    if slice > 0 { return [] }
+    let out: Vec<u8> = if n == 0 { npy_head(shape) } else { [] }
+    let ty = n % bands
+    let rows = std.num.min(high - ty * BAND, BAND)
+    let start = out.len()
+    out.append_move(Vec.zeroed_u8(rows * wide * 4))
+    let cut = vein.core.Cut { row: rank - 2, col: rank - 1, at }
+    for tx in 0..(wide + BAND - 1) / BAND {
+        let tile = s.tile(layer, cut, 0, ty, tx)?
+        let w = std.num.min(wide - tx * BAND, BAND)
+        for y in 0..rows { out.copy_from_slice(start + (y * wide + tx * BAND) * 4, tile.bytes, y * w * 4, w * 4) }
+    }
+    move out
+}
+
+/// The start of a numpy file of 32-bit labels.
+priv fn npy_head(shape: [u64]) -> Vec<u8> {
+    let dims = ""
+    for n in shape { dims.push("$n, ") }
+    let text = "{'descr': '<u4', 'fortran_order': False, 'shape': ($dims), }"
+    while (text.len() + 11) % 64 != 0 { text.push(" ") }
+    text.push("\n")
+    let out: Vec<u8> = [0x93, 78, 85, 77, 80, 89, 1, 0]
+    out.push_u16_le(text.len().to_u16())
+    let raw: [u8] = text
+    out.append_move(raw.to_vec())
+    move out
+}
+
+/// The CSV files napari writes and `vein show` reads, with one line per vertex.
+priv fn table(kind: vein.core.Kind, m: vein.core.Marks) -> str {
+    let out = match kind {
+        .Shapes => "index,shape-type,vertex-index",
+        .Tracks => "track-id",
+        _ => "index",
+    }
+    for c in 0..m.rank { out.push(",axis-$c") }
+    if kind == .Vectors { for c in 0..m.rank { out.push(",vector-$c") } }
+    let valued = kind == .Points && m.values.len() > 0
+    if valued { out.push(",value") }
+    out.push("\n")
+    for i in 0..m.count() {
+        let (a, b) = m.span(i)
+        for v in a..(if kind == .Vectors { a + 1 } else { b }) {
+            out.push("$i")
+            if kind == .Shapes { out.push(",${word(m.forms[i])},${v - a}") }
+            for c in 0..m.rank { out.push(",${m.at[v * m.rank + c]}") }
+            if kind == .Vectors { for c in 0..m.rank { out.push(",${m.at[(v + 1) * m.rank + c] - m.at[v * m.rank + c]}") } }
+            if valued { out.push(",${m.values[v]}") }
+            out.push("\n")
+        }
+    }
+    move out
+}
+
+priv fn word(f: vein.core.Form) -> str {
+    match f {
+        .Line => "line",
+        .Path => "path",
+        .Rectangle => "rectangle",
+        .Ellipse => "ellipse",
+        _ => "polygon",
+    }
+}
+
+/// An OBJ file, which names x first.
+priv fn mesh(m: vein.core.Marks) -> str {
+    let out = ""
+    for v in 0..m.at.len() / m.rank {
+        out.push("v")
+        for c in 0..m.rank { out.push(" ${m.at[v * m.rank + m.rank - 1 - c]}") }
+        out.push("\n")
+    }
+    for f in 0..m.faces.len() / 3 { out.push("f ${m.faces[f * 3] + 1} ${m.faces[f * 3 + 1] + 1} ${m.faces[f * 3 + 2] + 1}\n") }
+    move out
+}

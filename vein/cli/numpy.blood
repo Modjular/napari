@@ -1,0 +1,77 @@
+/// The `.npy` format: a small text header and the bytes of one array.
+namespace vein.numpy
+
+pub struct Array { pub shape: Vec<u64>, pub sample: vein.Sample, pub bytes: Vec<u8> }
+
+priv fn bad(message: str) -> vein.Bad { vein.Bad { message: message.clone() } }
+
+pub fn is_numpy(head: [u8]) -> bool { head.len() >= 10 && head[0] == 0x93 && head[1] == 78 && head[2] == 85 && head[3] == 77 }
+
+pub fn read(path: str) -> Array needs { std.sys.Fs } fails { vein.Bad } {
+    let data = std.sys.Fs.read(path) catch { e => fail vein.Bad.of_io(e, path) }
+    if !is_numpy(data) || data.len() < 12 { fail bad("$path is not a numpy array") }
+    let (from, size) = if data[6] == 1 { (10u64, std.bytes.load_u16_le(data, 8).to_u64()) } else { (12u64, std.bytes.load_u32_le(data, 8).to_u64()) }
+    if from + size > data.len() { fail bad("$path is cut short") }
+    let head = std.bytes.to_str(data[from..from + size]) catch { _ => fail bad("$path has a damaged header") }
+    let kind = value(head, "'descr':")
+    let big = kind.contains(">")
+    let sample: vein.Sample = match kind.replace("'", "").replace("<", "").replace(">", "").replace("|", "").trim() {
+        "b1" => .Bool,
+        "u1" => .U8,
+        "i1" => .I8,
+        "u2" => .U16,
+        "i2" => .I16,
+        "u4" => .U32,
+        "i4" => .I32,
+        "u8" => .U64,
+        "i8" => .I64,
+        "f2" => .F16,
+        "f4" => .F32,
+        "f8" => .F64,
+        other => fail bad("$path holds $other values, which are not numbers vein reads"),
+    }
+    if value(head, "'fortran_order':").contains("True") { fail bad("$path is in Fortran order; save it with numpy.ascontiguousarray first") }
+    let shape: Vec<u64> = []
+    let inside = value(head, "'shape': (")
+    for part in inside.split(",") {
+        if part.trim().len() == 0 { continue }
+        shape.push(std.num.parse_u64(part.trim()) ?? fail bad("$path has a damaged shape"))
+    }
+    let need = vein.product(shape)? * sample.size()
+    if data.len() - from - size < need { fail bad("$path is cut short") }
+    let bytes = data[from + size..from + size + need].to_vec()
+    if big { vein.swap_items(mut bytes, sample.size()) }
+    Array { shape, sample, bytes }
+}
+
+/// The text after `key`, up to the next `)` for a shape and the next `,` otherwise.
+priv fn value(head: str, key: str) -> str {
+    let after = ""
+    let seen = false
+    for part in head.split(key) {
+        if seen {
+            after = part.clone()
+            break
+        }
+        seen = true
+    }
+    let end = if key.ends_with("(") { ")" } else { "," }
+    for part in after.split(end) { return part.trim().clone() }
+    after
+}
+
+/// The numbers of an array as `f64`.
+pub fn Array.numbers(a: Array) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let size = a.sample.size()
+    for i in 0..a.bytes.len() / size {
+        out.push(match a.sample {
+            .F64 => std.f64.from_bits(std.bytes.load_u64_le(a.bytes, i * 8)),
+            .I64 => std.bytes.load_i64_le(a.bytes, i * 8).to_f64(),
+            .U64 => std.bytes.load_u64_le(a.bytes, i * 8).to_f64(),
+            .F16 => std.f16.from_bits(std.bytes.load_u16_le(a.bytes, i * 2)).to_f64(),
+            _ => vein.value_at(a.bytes, i, a.sample.wire()),
+        })
+    }
+    move out
+}

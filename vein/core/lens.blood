@@ -1,0 +1,280 @@
+/// How the world lands on the screen, flat or in 3D, and marks as the two things every renderer
+/// can draw: thick lines and triangles.
+namespace vein.core
+
+/// Turns world positions into device pixels, with a depth that grows away from the eye.
+pub struct Lens {
+    /// The shared axes along depth, rows and columns.
+    pub axes: [u64; 3],
+    pub center: [f64; 3],
+    /// The rotation, row by row, from depth, rows and columns of the world to those of the screen.
+    pub turn: [f64; 9],
+    /// Device pixels per world unit.
+    pub dense: f64,
+    pub mid_x: f64,
+    pub mid_y: f64,
+    pub solid: bool,
+}
+
+/// The lens the camera gives in a window of size `c`.
+pub fn Scene.lens(s: Scene, c: Canvas) -> Lens {
+    let n = s.order.len()
+    let (row, col) = s.across()
+    let depth = if s.solid { s.order[n - 3] } else { row }
+    let eye = s.eye(c)
+    let turn: [f64; 9] = if s.solid { rotation(s.camera.angles) } else { [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+    let (low, high) = s.extent(depth)
+    let z = if s.camera.home { (low + high) * 0.5 } else { s.camera.center[depth] }
+    Lens { axes: [depth, row, col], center: [z, eye.y, eye.x], turn, dense: eye.zoom * c.ratio, mid_x: c.wide * 0.5, mid_y: c.high * 0.5, solid: s.solid }
+}
+
+/// Turns around the screen's columns, then rows, then depth, in degrees.
+pub fn rotation(angles: [f64]) -> [f64; 9] {
+    let k = 0.017453292519943295
+    let (sa, ca) = (std.f64.sin(angles[0] * k), std.f64.cos(angles[0] * k))
+    let (sb, cb) = (std.f64.sin(angles[1] * k), std.f64.cos(angles[1] * k))
+    let (sc, cc) = (std.f64.sin(angles[2] * k), std.f64.cos(angles[2] * k))
+    // Around the columns: depth and rows mix; around the rows: depth and columns; then the plane.
+    let a: [f64; 9] = [ca, -sa, 0.0, sa, ca, 0.0, 0.0, 0.0, 1.0]
+    let b: [f64; 9] = [cb, 0.0, -sb, 0.0, 1.0, 0.0, sb, 0.0, cb]
+    let c: [f64; 9] = [1.0, 0.0, 0.0, 0.0, cc, -sc, 0.0, sc, cc]
+    times(c, times(b, a))
+}
+
+pub fn times(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..3 { for j in 0u64..3 { for k in 0u64..3 { out[i * 3 + j] = out[i * 3 + j] + a[i * 3 + k] * b[k * 3 + j] } } }
+    out
+}
+
+/// Column, row and depth on screen, in device pixels.
+pub fn Lens.see(l: Lens, z: f64, y: f64, x: f64) -> (f64, f64, f64) {
+    if !l.solid { return ((x - l.center[2]) * l.dense + l.mid_x, (y - l.center[1]) * l.dense + l.mid_y, 0.0) }
+    let (dz, dy, dx) = (z - l.center[0], y - l.center[1], x - l.center[2])
+    let t = l.turn
+    (
+        (t[6] * dz + t[7] * dy + t[8] * dx) * l.dense + l.mid_x, (t[3] * dz + t[4] * dy + t[5] * dx) * l.dense + l.mid_y,
+        (t[0] * dz + t[1] * dy + t[2] * dx) * l.dense,
+    )
+}
+
+/// The world position, as depth, row and column, of a point on the screen.
+pub fn Lens.unsee(l: Lens, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let (sx, sy, sz) = ((x - l.mid_x) / l.dense, (y - l.mid_y) / l.dense, z / l.dense)
+    if !l.solid { return (l.center[0], l.center[1] + sy, l.center[2] + sx) }
+    // A rotation is undone by its transpose.
+    let t = l.turn
+    (
+        l.center[0] + t[0] * sz + t[3] * sy + t[6] * sx, l.center[1] + t[1] * sz + t[4] * sy + t[7] * sx,
+        l.center[2] + t[2] * sz + t[5] * sy + t[8] * sx,
+    )
+}
+
+// ── Sketches ────────────────────────────────────────────────────────────────────────────────
+
+/// Bytes per stroke and per corner, as the shaders in `web/static/gpu.js` and the software painter
+/// read them.
+pub const STROKE: u64 = 44
+pub const CORNER: u64 = 16
+
+/// A layer of marks on the screen. All numbers are little-endian 32 bits.
+///
+/// A stroke is a thick line with round ends: x, y, depth of both ends, half its width, the width
+/// of its border, its symbol (0 round, 1 square, 2 cross), then RGBA of the inside and the border.
+/// A dot is a stroke of no length. A corner is x, y, depth and RGBA; three make a triangle.
+pub struct Sketch { pub strokes: Vec<u8>, pub corners: Vec<u8> }
+
+priv fn put(mut out: Vec<u8>, x: f64) { out.push_u32_le(x.to_f32().to_bits()) }
+
+priv fn put_color(mut out: Vec<u8>, rgb: u32, alpha: u32) {
+    out.push(((rgb >> 16) & 255).to_u8())
+    out.push(((rgb >> 8) & 255).to_u8())
+    out.push((rgb & 255).to_u8())
+    out.push(alpha.to_u8())
+}
+
+@derive(Copy)
+pub struct Spot3 { pub x: f64, pub y: f64, pub z: f64 }
+
+/// The pen for one layer.
+pub struct Pen {
+    pub lens: Lens,
+    /// For every axis of the layer: where the slider stands in data units, or NaN on the screen.
+    at: Vec<f64>,
+    /// The layer's own axes along depth, rows and columns, if it has them.
+    own: [Option<u64>; 3],
+    colors: Vec<u8>,
+    out: Sketch,
+}
+
+/// The pen for a layer of marks with the sliders at `at`.
+pub fn Scene.pen(s: Scene, l: Layer, at: [u64], c: Canvas) -> Pen {
+    let lens = s.lens(c)
+    let n = s.axes.len()
+    let own: [Option<u64>; 3] = [if s.solid { s.own(l, lens.axes[0], n) } else { .None }, s.own(l, lens.axes[1], n), s.own(l, lens.axes[2], n)]
+    let stand: Vec<f64> = []
+    for i in 0..l.rank() {
+        let axis = n - l.rank() + i
+        let on_screen = false
+        for o in own { if o is .Some(k) && k == i { on_screen = true } }
+        stand.push(if on_screen { std.f64.NAN } else { std.f64.round((s.axes[axis].origin + at[axis].to_f64() * s.axes[axis].step - l.origin[i]) / l.scale[i]) })
+    }
+    Pen { lens, at: stand, own, colors: l.colors(), out: Sketch { strokes: [], corners: [] } }
+}
+
+/// Draws a layer of marks with the sliders at `at`.
+pub fn Scene.sketch(s: Scene, l: Layer, at: [u64], c: Canvas) -> Sketch {
+    let .Some(m) = l.marks else { return Sketch { strokes: [], corners: [] } }
+    let p = s.pen(l, at, c)
+    // Data units to device pixels, for sizes.
+    let unit = p.lens.dense * l.scale[l.rank() - 1]
+    let wide = std.num.max(l.style.width * unit, 1.0) * 0.5
+    let inside: u32 = if l.style.filled { 255 } else { 0 }
+    let picked: Set<u64> = Set.new()
+    for id in m.chosen { let _ = picked.insert(id) }
+    let time = if l.rank() > 0 && p.at[0] == p.at[0] { p.at[0] } else { std.f64.INFINITY }
+    // Fills lie below all outlines.
+    if l.style.filled {
+        for f in 0..m.faces.len() / 3 {
+            let (a, b, k) = (m.faces[f * 3], m.faces[f * 3 + 1], m.faces[f * 3 + 2])
+            if p.sliced() && l.kind == .Surface {
+                p.cut(l, m, a, b, k, wide)
+                continue
+            }
+            if !(p.here(m, a) && p.here(m, b) && p.here(m, k)) { continue }
+            for v in [a, b, k] { p.corner(p.place(l, m, v), p.color(l, m, v)) }
+        }
+    }
+    for i in 0..m.count() {
+        let (a, b) = m.span(i)
+        let chosen = picked.contains(m.ids[i])
+        let edge = if chosen { 0x00ffff } else { l.style.edge }
+        match m.forms[i] {
+            .Mesh => {},
+            .Dot => if p.here(m, a) {
+                let spot = p.place(l, m, a)
+                let border = if chosen { std.num.max(l.style.width * unit, 2.0) } else { l.style.width * unit }
+                p.stroke(spot, spot, l.style.size * unit * 0.5, border, symbol(l.style.symbol), p.color(l, m, a), inside, edge)
+            },
+            .Line | .Path => if p.whole(m, a, b) {
+                for k in a..b - 1 { p.stroke(p.place(l, m, k), p.place(l, m, k + 1), wide, 0.0, 0, edge, 255, 0) }
+            },
+            .Vector => if p.here(m, a) {
+                p.stroke(p.place(l, m, a), p.place(l, m, a + 1), wide, 0.0, 0, if chosen { 0x00ffff } else { p.color(l, m, a) }, 255, 0)
+            },
+            .Track => {
+                for k in a + 1..b {
+                    let now = m.at[k * m.rank]
+                    // The part of the way made up to now, as far back as the tail reaches.
+                    if m.at[(k - 1) * m.rank] >= time || now < time - l.style.tail.to_f64() { continue }
+                    if !(p.along(m, k - 1) && p.along(m, k)) { continue }
+                    p.stroke(p.place(l, m, k - 1), p.place(l, m, k), wide, 0.0, 0, if chosen { 0x00ffff } else { p.color(l, m, k) }, 255, 0)
+                }
+            },
+            .Polygon | .Rectangle => if p.whole(m, a, b) {
+                for k in a..b { p.stroke(p.place(l, m, k), p.place(l, m, if k + 1 < b { k + 1 } else { a }), wide, 0.0, 0, edge, 255, 0) }
+            },
+            .Ellipse => if p.whole(m, a, b) { p.ellipse(l, m, a, wide, edge) },
+        }
+    }
+    move p.out
+}
+
+priv fn symbol(name: str) -> u64 { match name { "square" => 1, "cross" => 2, _ => 0 } }
+
+/// Whether some axis of the layer is on a slider.
+priv fn Pen.sliced(p: Pen) -> bool {
+    for x in p.at { if x == x { return true } }
+    false
+}
+
+/// Whether a vertex lies on the slice.
+pub fn Pen.here(p: Pen, m: Marks, v: u64) -> bool {
+    for c in 0..m.rank { if p.at[c] == p.at[c] && std.f64.round(m.at[v * m.rank + c]) != p.at[c] { return false } }
+    true
+}
+
+/// The same without the first axis, along which tracks run.
+priv fn Pen.along(p: Pen, m: Marks, v: u64) -> bool {
+    for c in 1..m.rank { if p.at[c] == p.at[c] && std.f64.abs(m.at[v * m.rank + c] - p.at[c]) > 1.5 { return false } }
+    true
+}
+
+pub fn Pen.whole(p: Pen, m: Marks, a: u64, b: u64) -> bool {
+    for v in a..b { if !p.here(m, v) { return false } }
+    true
+}
+
+priv fn Pen.spot(p: Pen, l: Layer, at: [f64]) -> Spot3 {
+    let world: [f64; 3] = [p.lens.center[0], 0.0, 0.0]
+    for i in 0u64..3 { if p.own[i] is .Some(k) { world[i] = l.origin[k] + at[k] * l.scale[k] } }
+    let (x, y, z) = p.lens.see(world[0], world[1], world[2])
+    Spot3 { x, y, z }
+}
+
+pub fn Pen.place(p: Pen, l: Layer, m: Marks, v: u64) -> Spot3 { p.spot(l, m.at[v * m.rank..(v + 1) * m.rank]) }
+
+priv fn Pen.color(p: Pen, l: Layer, m: Marks, v: u64) -> u32 {
+    if m.values.len() == 0 || l.colormap == "custom" { return l.tint }
+    let w = l.limits ?? l.range
+    let t = std.num.clamp((m.values[v] - w.lo) / std.num.max(w.hi - w.lo, 1.0e-30), 0.0, 1.0)
+    let i = (std.f64.pow(t, l.gamma) * 255.0 + 0.5).to_u64() * 4
+    (p.colors[i].to_u32() << 16) | (p.colors[i + 1].to_u32() << 8) | p.colors[i + 2].to_u32()
+}
+
+priv fn Pen.stroke(mut p: Pen, a: Spot3, b: Spot3, half: f64, border: f64, symbol: u64, color: u32, inside: u32, edge: u32) {
+    let reach = half + 2.0
+    // Nothing off the screen travels further.
+    if std.num.max(a.x, b.x) < -reach || std.num.max(a.y, b.y) < -reach { return }
+    if std.num.min(a.x, b.x) > p.lens.mid_x * 2.0 + reach || std.num.min(a.y, b.y) > p.lens.mid_y * 2.0 + reach { return }
+    for x in [a.x, a.y, a.z, b.x, b.y, b.z, half, border, symbol.to_f64()] { put(mut p.out.strokes, x) }
+    put_color(mut p.out.strokes, color, inside)
+    put_color(mut p.out.strokes, edge, 255)
+}
+
+priv fn Pen.corner(mut p: Pen, a: Spot3, color: u32) {
+    for x in [a.x, a.y, a.z] { put(mut p.out.corners, x) }
+    put_color(mut p.out.corners, color, 255)
+}
+
+/// The ellipse in the box with corners `a..a + 4`.
+priv fn Pen.ellipse(mut p: Pen, l: Layer, m: Marks, a: u64, wide: f64, edge: u32) {
+    let n: u64 = 48
+    let ring: Vec<Spot3> = []
+    let mid = Vec.filled<f64>(m.rank, 0.0)
+    for c in 0..m.rank { mid[c] = (m.at[a * m.rank + c] + m.at[(a + 2) * m.rank + c]) * 0.5 }
+    for i in 0..n {
+        let turn = i.to_f64() / n.to_f64() * 6.283185307179586
+        let (u, v) = (std.f64.cos(turn) * 0.5, std.f64.sin(turn) * 0.5)
+        let at: Vec<f64> = []
+        for c in 0..m.rank {
+            let first = m.at[a * m.rank + c]
+            at.push(mid[c] + (m.at[(a + 1) * m.rank + c] - first) * u + (m.at[(a + 3) * m.rank + c] - first) * v)
+        }
+        ring.push(p.spot(l, at))
+    }
+    let center = p.spot(l, mid)
+    for i in 0..n {
+        let (from, to) = (ring[i], ring[(i + 1) % n])
+        if l.style.filled { for x in [center, from, to] { p.corner(x, l.tint) } }
+        p.stroke(from, to, wide, 0.0, 0, edge, 255, 0)
+    }
+}
+
+/// Where the slice cuts a triangle of a surface.
+priv fn Pen.cut(mut p: Pen, l: Layer, m: Marks, a: u64, b: u64, c: u64, wide: f64) {
+    // Only one axis can be cut this way; the others must match.
+    let axis: Option<u64> = .None
+    for i in 0..m.rank { if p.at[i] == p.at[i] { axis = .Some(i) } }
+    let k = axis ?? return
+    let ends: Vec<Spot3> = []
+    for (from, to) in [(a, b), (b, c), (c, a)] {
+        let (u, v) = (m.at[from * m.rank + k] - p.at[k], m.at[to * m.rank + k] - p.at[k])
+        if (u < 0.0) == (v < 0.0) { continue }
+        let share = u / (u - v)
+        let at: Vec<f64> = []
+        for i in 0..m.rank { at.push(m.at[from * m.rank + i] * (1.0 - share) + m.at[to * m.rank + i] * share) }
+        ends.push(p.spot(l, at))
+    }
+    if ends.len() == 2 { p.stroke(ends[0], ends[1], wide, 0.0, 0, p.color(l, m, a), 255, 0) }
+}

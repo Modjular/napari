@@ -15,6 +15,17 @@ pub enum Act {
     Step { by: i32 },
     Turn { by: i32 },
     Play { axis: u64 },
+    /// Adds an empty layer to draw in.
+    New { kind: Kind },
+    Use { tool: Tool },
+    /// The pointer went down with a tool other than `Pan`; `more` adds to the selection.
+    Press { x: f64, y: f64, more: bool },
+    /// The pointer moved, down or not.
+    Drag { x: f64, y: f64 },
+    Release { x: f64, y: f64 },
+    /// Completes a path or polygon.
+    Finish,
+    Cancel,
     /// A tile request ended; `ok` when its pixels are on the GPU.
     Loaded { id: u64, ok: bool },
     /// The server accepted a batch of edits, this viewer's own if `mine`.
@@ -35,6 +46,13 @@ pub fn Viewer.act(mut v: Viewer, move a: Act) {
         .Step { by } => v.step(by),
         .Turn { by } => v.shift_focus(by),
         .Play { axis } => v.play(axis),
+        .New { kind } => v.start_layer(kind),
+        .Use { tool } => v.use_tool(tool),
+        .Press { x, y, more } => v.press(x, y, more),
+        .Drag { x, y } => v.drag(x, y),
+        .Release { x, y } => v.release(x, y),
+        .Finish => v.finish(),
+        .Cancel => v.cancel(),
         .Loaded { id, ok } => v.loaded(id, ok),
         .Receive { edits, mine } => v.receive(edits, mine),
         .Restart { scene } => v.restart(move scene),

@@ -27,7 +27,12 @@ pub struct Source {
     pub channel_axis: Option<u64>,
     pub channels: Vec<vein.zarr.Channel>,
     pub notes: Vec<str>,
+    /// The values name things instead of measuring them.
+    pub labels: bool,
 }
+
+/// The sample type the viewer gets.
+pub fn Source.wire(s: Source) -> vein.core.Dtype { if s.labels && s.sample.size() == 8 { .U32 } else { s.sample.wire() } }
 
 
 priv fn file_name(path: str) -> str {
@@ -48,9 +53,11 @@ pub fn open_source(path: str) -> Source needs { std.sys.Fs } fails { Bad } {
             defer std.sys.Fs.close_quiet(move fd)
             std.sys.Fs.read_exact_at(fd, 0, std.num.min(std.sys.Fs.size(fd)?, 16))?
         } catch { e => fail Bad.of_io(e, path) }
-        if vein.tiff.is_tiff(head) { from_tiff(path)? } else { from_raster(path)? }
+        if vein.tiff.is_tiff(head) { from_tiff(path)? } else if vein.numpy.is_numpy(head) { from_numpy(path)? } else { from_raster(path)? }
     }
     let _ = product(s.levels[0].shape)?
+    // napari's guess.
+    s.labels = s.comps == 1 && (s.sample == .I32 || s.sample == .U32 || s.sample == .I64 || s.sample == .U64)
     move s
 }
 
@@ -79,7 +86,7 @@ priv fn from_zarr(move image: vein.zarr.Image) -> Source fails { Bad } {
         levels.push(Level { shape: a.shape.clone(), chunk: a.chunk.clone(), backing: .Zarr { array: move a } })
     }
     Source {
-        name, sample, comps, axes: names, levels, channel_axis, channels, notes,
+        name, sample, comps, axes: names, levels, channel_axis, channels, notes, labels: false,
         scale: if scale.len() == rank { scale } else { Vec.filled<f64>(lead + 2, 1.0) },
         translate: if translate.len() == rank { translate } else { Vec.filled<f64>(lead + 2, 0.0) },
     }
@@ -103,7 +110,22 @@ priv fn from_tiff(path: str) -> Source needs { std.sys.Fs } fails { Bad } {
     let rank = axes.len()
     Source {
         name: file_name(path), sample, comps, axes, levels, scale: Vec.filled<f64>(rank, 1.0), translate: Vec.filled<f64>(rank, 0.0),
-        channel_axis: .None, channels: [], notes,
+        channel_axis: .None, channels: [], notes, labels: false,
+    }
+}
+
+priv fn from_numpy(path: str) -> Source needs { std.sys.Fs } fails { Bad } {
+    let vein.numpy.Array { shape, sample, bytes } = vein.numpy.read(path)?
+    let rank = shape.len()
+    let rgb = looks_rgb(shape)
+    let lead = rank.checked_sub(if rgb { 3 } else { 2 }) ?? fail bad("$path has $rank dimension; an image needs at least 2")
+    for n in shape { if n == 0 { fail bad("$path is empty") } }
+    let axes: Vec<str> = []
+    for i in 0..lead + 2 { axes.push(if i == lead { "y" } else if i > lead { "x" } else { "$i" }) }
+    Source {
+        name: file_name(path), sample, comps: if rgb { shape[rank - 1] } else { 1 }, axes,
+        levels: [Level { shape: shape.clone(), chunk: shape, backing: .Raw { bytes: move bytes } }],
+        scale: Vec.filled<f64>(lead + 2, 1.0), translate: Vec.filled<f64>(lead + 2, 0.0), channel_axis: .None, channels: [], notes: [], labels: false,
     }
 }
 
@@ -115,6 +137,6 @@ priv fn from_raster(path: str) -> Source needs { std.sys.Fs } fails { Bad } {
     Source {
         name: file_name(path), sample: pic.sample, comps: pic.comps, axes: ["y", "x"],
         levels: [Level { shape: shape.clone(), chunk: shape, backing: .Raw { bytes: move pic.bytes } }],
-        scale: [1.0, 1.0], translate: [0.0, 0.0], channel_axis: .None, channels: [], notes: [],
+        scale: [1.0, 1.0], translate: [0.0, 0.0], channel_axis: .None, channels: [], notes: [], labels: false,
     }
 }

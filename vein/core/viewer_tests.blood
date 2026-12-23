@@ -16,7 +16,7 @@ priv fn square(side: u64, lead: Vec<u64>, stored: bool) -> Layer {
         if n <= TILE || !stored { break }
         n = (n + 1) / 2
     }
-    Layer.image("x", names, Raster { dtype: .U8, comps: 1, levels })
+    Layer.image("x", names, Raster { source: 1, dtype: .U8, comps: 1, levels })
 }
 
 priv fn stack(layers: [Layer]) -> Scene {
@@ -32,6 +32,12 @@ priv fn open(layers: Vec<Layer>) -> Viewer {
 }
 
 priv fn at(v: Viewer, x: f64, y: f64) -> (f64, f64) { v.replica.scene.eye(v.canvas).world(v.canvas, x, y) }
+
+/// The first image drawn.
+priv fn tiles(f: Frame) -> Draw fails { std.NotFound } {
+    for s in f.draws { if s is .Tiles { draw } { return draw.clone() } }
+    fail std.NotFound {}
+}
 
 /// Answers every request until the viewer rests; returns how many tiles it asked for.
 priv fn settle(mut v: Viewer, mut now: f64) -> u64 {
@@ -80,14 +86,14 @@ test "panning moves the image with the pointer" {
 test "the drawn level follows the zoom" {
     let v = open([square(4096, [], true)])
     // Fitted, 4096 pixels cover 950, so a quarter of the resolution is closest.
-    assert v.frame(1.0).draws[0].level == 2
+    assert tiles(v.frame(1.0))?.level == 2
     v.zoom_at(500.0, 500.0, 100.0)
-    assert v.frame(2.0).draws[0].level == 0
+    assert tiles(v.frame(2.0))?.level == 0
 }
 
 test "a small image is drawn from its full resolution" {
     let v = open([square(800, [], false)])
-    assert v.frame(1.0).draws[0].level == 0
+    assert tiles(v.frame(1.0))?.level == 0
 }
 
 test "only visible tiles are requested, and all of them" {
@@ -99,7 +105,7 @@ test "only visible tiles are requested, and all of them" {
     assert asked >= 4 && asked <= 9
     let f = v.frame(now + 16.0)
     assert f.draws.len() == 1
-    assert f.draws[0].level == 0
+    assert tiles(f)?.level == 0
     assert !f.busy
 }
 
@@ -185,7 +191,7 @@ test "layers wait for their contrast limits" {
     let g = v.frame(2.0)
     assert g.ranges.len() == 0
     assert g.draws.len() == 1
-    assert near(g.draws[0].hi, 90.0)
+    assert near(tiles(g)?.hi, 90.0)
 }
 
 test "contrast limits never cross and stretch the slider" {
@@ -201,7 +207,7 @@ test "many layers never plan more tiles than their textures hold" {
     let many: Vec<Layer> = []
     for _ in 0u64..40 {
         let m = square(16384, [], true)
-        m.raster = .Some(Raster { dtype: .F32, comps: 1, levels: [[16384, 16384]] })
+        m.raster = .Some(Raster { source: 1, dtype: .F32, comps: 1, levels: [[16384, 16384]] })
         many.push(move m)
     }
     let v = open(many)
@@ -227,7 +233,7 @@ test "the probe names the pixel and finds its tile" {
 }
 
 test "a side view asks for the axes it shows and starts fitted" {
-    let l = Layer.image("x", ["z", "y", "x"], Raster { dtype: .U8, comps: 1, levels: [[60, 700, 900]] })
+    let l = Layer.image("x", ["z", "y", "x"], Raster { source: 1, dtype: .U8, comps: 1, levels: [[60, 700, 900]] })
     let v = open([l])
     v.make(.Order { order: [1, 0, 2] })
     let f = v.frame(1.0)
@@ -246,4 +252,107 @@ test "two windows settle on one canvas size" {
     assert v.frame(2.0).edits.len() == 0
     v.pan(1.0, 0.0)
     assert v.frame(3.0).edits.len() == 2
+}
+
+priv fn stroke(path: [f64], radius: f64, value: u64) -> Stroke { Stroke { row: 0, col: 1, at: [0, 0], path: path.to_vec(), radius, value, first: true } }
+
+test "a stroke covers what is near its line" {
+    let cases: Vec<Vec<f64>> = [[6.5, 20.0, 30.0], [3.0, 5.0, 5.0, 40.0, 52.0], [2.0, 50.0, 10.0, 50.0, 40.0], [8.0, 10.0, 33.0, 44.0, 33.5], [0.5, 3.0, 3.0]]
+    for one in cases {
+        let radius = one[0]
+        let path: [f64] = one[1..one.len()]
+        let s = stroke(path, radius, 1)
+        let seen = Vec.filled<bool>(60 * 60, false)
+        for r in s.runs(0, 0, 60, 60, 1.0, 1.0) { for x in r.x0..r.x1 { seen[r.y * 60 + x] = true } }
+        let (y1, x1) = if path.len() == 4 { (path[2], path[3]) } else { (path[0], path[1]) }
+        for y in 0u64..60 { for x in 0u64..60 {
+            let (dy, dx) = (y1 - path[0], x1 - path[1])
+            let long = dy * dy + dx * dx
+            let t = if long > 0.0 { std.num.clamp(((y.to_f64() - path[0]) * dy + (x.to_f64() - path[1]) * dx) / long, 0.0, 1.0) } else { 0.0 }
+            let (ey, ex) = (path[0] + t * dy - y.to_f64(), path[1] + t * dx - x.to_f64())
+            let d = std.f64.sqrt(ey * ey + ex * ex)
+            if std.f64.abs(d - radius) > 1.0e-9 { assert seen[y * 60 + x] == (d < radius) }
+        } }
+        // Tiles and lower levels see the same stroke.
+        for r in s.runs(16, 8, 30, 40, 1.0, 1.0) { for x in r.x0..r.x1 { assert seen[(r.y + 16) * 60 + x + 8] } }
+        for r in s.runs(0, 0, 30, 30, 2.0, 2.0) { for x in r.x0..r.x1 { assert seen[r.y * 2 * 60 + x * 2] } }
+    }
+}
+
+test "paint lands on loaded tiles, on late ones, and undo reloads" {
+    let raster = Raster { source: 1, dtype: .U32, comps: 1, levels: [[900, 900]] }
+    let v = open([Layer.labels("l", ["y", "x"], raster)])
+    let f = v.frame(1.0)
+    v.receive(f.edits, true)
+    assert f.loads.len() == 4
+    assert tiles(f)?.labels
+    v.loaded(f.loads[0].id, true)
+    v.use_tool(.Paint)
+    let (x, y): (f64, f64) = (565.0, 565.0)
+    v.press(x, y, false)
+    v.release(x + 20.0, y)
+    let g = v.frame(2.0)
+    let sent: u64 = 0
+    for e in g.edits { if e is .Paint { .. } { sent += 1 } }
+    assert sent == 2
+    let hit = g.blots.len()
+    assert hit > 0
+    // The others arrive after the stroke and get all of it.
+    for k in 1u64..4 { v.loaded(f.loads[k].id, true) }
+    assert v.frame(3.0).blots.len() > hit
+    assert !v.frame(4.0).busy
+    v.receive([.Undo { layer: 1 }], false)
+    let h = v.frame(5.0)
+    assert h.busy && h.loads.len() == 4 && h.loads[0].version > f.loads[0].version
+}
+
+test "tools draw, select, move and remove" {
+    let v = open([square(400, [5], true)])
+    v.act(.New { kind: .Points })
+    let echo = v.frame(1.0).edits
+    v.receive(echo, true)
+    assert v.tool == .Add
+    v.press(500.0, 500.0, false)
+    v.press(700.0, 500.0, false)
+    v.receive(v.frame(2.0).edits, true)
+    let i = v.replica.scene.find(2) ?? 9
+    let m = v.replica.scene.layers[i].marks.clone() ?? fail std.NotFound {}
+    assert m.count() == 2
+    assert m.at[0] == 2.0 && near(m.at[1], 199.5)
+    assert v.replica.scene.layers[i].about == "2 points in 3D"
+    let drawn = v.sketch(2)
+    assert drawn.strokes.len() == 2 * STROKE
+    v.use_tool(.Select)
+    v.press(700.0, 500.0, false)
+    v.release(700.0, 600.0)
+    v.receive(v.frame(3.0).edits, true)
+    let n = v.replica.scene.layers[i].marks.clone() ?? fail std.NotFound {}
+    assert n.chosen == [2]
+    assert n.at[4] > m.at[4] + 30.0 && n.at[5] == m.at[5] && n.at[1] == m.at[1]
+    // Another slice shows neither.
+    v.slide(0, 0.0)
+    v.receive(v.frame(4000.0).edits, true)
+    let _ = v.frame(9000.0)
+    assert v.sketch(2).strokes.len() == 0
+    v.make(.Erase { layer: 2, items: [1] })
+    v.receive(v.frame(9001.0).edits, true)
+    let k = v.replica.scene.layers[i].marks.clone() ?? fail std.NotFound {}
+    assert k.ids == [2] && k.at.len() == 3
+}
+
+test "polygons are filled exactly, dents included" {
+    let m = Marks.new(2)
+    // An arrow head with a dent, clockwise and the other way around.
+    m.add(.Polygon, [0.0, 0.0, 10.0, 5.0, 0.0, 10.0, 4.0, 5.0])
+    m.add(.Polygon, [4.0, 5.0, 0.0, 10.0, 10.0, 5.0, 0.0, 0.0])
+    m.add(.Rectangle, [0.0, 0.0, 0.0, 4.0, 3.0, 4.0, 3.0, 0.0])
+    let areas: [f64; 3] = [0.0, 0.0, 0.0]
+    for f in 0..m.faces.len() / 3 {
+        let (a, b, c) = (m.faces[f * 3], m.faces[f * 3 + 1], m.faces[f * 3 + 2])
+        let twice = (m.at[b * 2] - m.at[a * 2]) * (m.at[c * 2 + 1] - m.at[a * 2 + 1]) - (m.at[b * 2 + 1] - m.at[a * 2 + 1]) * (m.at[c * 2] - m.at[a * 2])
+        areas[a / 4] = areas[a / 4] + std.f64.abs(twice) * 0.5
+    }
+    assert near(areas[0], 30.0) && near(areas[1], 30.0) && near(areas[2], 12.0)
+    m.drop([1])
+    assert m.faces.len() == 12 && m.starts == [0, 4]
 }

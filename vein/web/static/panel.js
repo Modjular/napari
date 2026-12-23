@@ -2,26 +2,46 @@
 
 import * as blood from './blood.js'
 import { value } from './gpu.js'
-import { $ } from './link.js'
+import { $, bytes, trouble } from './link.js'
 import { make, send, tell } from './app.js'
 
 let scene
 let playing
+let using = 'Pan'
 const short = (x) => (Number.isInteger(x) ? String(x) : String(Number(x.toPrecision(5))))
 const chosen = () => scene?.layers.find((l) => l.id === scene.selected)
 const set = (layer, to) => make({ Set: { layer: layer.id, to } })
 const change = (to) => chosen() && set(chosen(), to)
 
 export const toggleSelected = () => chosen() && change({ Visible: { on: !chosen().visible } })
-export const removeSelected = () => chosen() && make({ Remove: { layer: scene.selected } })
+/** The tool in use; tools without a layer to work on count as `Pan`. */
+export const tool = () => (toolsOf(chosen()).includes(using) ? using : 'Pan')
+export function use(name) {
+  // At once, not with the next frame: a click may follow right away.
+  using = name
+  tell({ Use: { tool: name } })
+}
+/** Removes the selected items, or the layer when none are. */
+export const remove = () => {
+  const items = chosen()?.marks?.chosen ?? []
+  if (items.length && tool() !== 'Pan') make({ Erase: { layer: scene.selected, items } })
+  else if (chosen()) make({ Remove: { layer: scene.selected } })
+}
+export const undo = (again) => chosen()?.kind === 'Labels' && make({ [again ? 'Redo' : 'Undo']: { layer: scene.selected } })
+/** Takes the label under the pointer for the brush. */
+export const pick = () => under?.length && change({ Label: { n: under[0] } })
 /** Fits the contrast limits to the slice on screen. */
-export const autoContrast = () => chosen()?.raster && send(`/api/contrast/${scene.selected}?slice=1`)
+export const autoContrast = () => chosen()?.kind === 'Image' && send(`/api/contrast/${scene.selected}?slice=1`)
 
+let under
 export function showProbe(probe) {
   let text = ''
+  under = null
   if (probe) {
     const found = value(probe)
     text = probe.label
+    under = found
+    if (probe.value) text += `: ${probe.value}`
     if (found) text += `: ${probe.mean ? '≈ ' : ''}${found.map(short).join(', ')}`
   }
   $('probe').textContent = text
@@ -85,16 +105,25 @@ function put(input, text) {
 
 /** Paints a colormap into a canvas when it is not there yet. */
 function paintColors(target, layer) {
-  const named = `${layer.colormap} ${layer.tint}`
+  const named = `${layer.kind} ${layer.colormap} ${layer.tint}`
   if (target.named === named) return
   target.named = named
   target.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(blood.colors(layer.id).buffer), target.width, target.height), 0, 0)
 }
 
-const hasColors = (l) => l.raster?.comps === 1
+const hasColors = (l) => l.raster?.comps === 1 || !!l.marks
+
+/** The tools that fit a layer. */
+const toolsOf = (l) => (scene?.solid ? [] : {
+  Labels: ['Pan', 'Paint', 'Erase', 'Fill', 'Pick'],
+  Points: ['Pan', 'Add', 'Select'],
+  Shapes: ['Pan', 'Select', 'Polygon', 'Rectangle', 'Ellipse', 'Line', 'Path'],
+  Vectors: ['Pan', 'Select'],
+  Tracks: ['Pan', 'Select'],
+}[l?.kind] ?? [])
 
 export function showPanel(panel) {
-  ;({ scene, playing } = panel)
+  ;({ scene, playing, tool: using } = panel)
   document.title = `${scene.title} · vein`
   if (!$('colormap').length) $('colormap').append(...[...blood.colormaps(), 'custom'].map((name) => new Option(name)))
   // The topmost layer comes first, as in napari.
@@ -125,9 +154,14 @@ export function showPanel(panel) {
   }
   $('roll').hidden = scene.axes.length < 3
   $('controls').hidden = !chosen()
+  $('save').disabled = !chosen() || chosen().kind === 'Image'
+  $('view').classList.toggle('tool', tool() !== 'Pan')
   if (chosen()) showControls(chosen())
   $('scale').textContent = `${short(Number(panel.percent.toPrecision(3)))}%`
 }
+
+const hex = (rgb) => `#${rgb.toString(16).padStart(6, '0')}`
+const rgb = (text) => parseInt(text.slice(1), 16)
 
 function showControls(l) {
   $('about-name').textContent = l.name
@@ -138,13 +172,49 @@ function showControls(l) {
   $('gamma-out').textContent = l.gamma.toFixed(2)
   put($('blending'), l.blending)
   put($('interpolation'), l.linear ? 'linear' : 'nearest')
-  for (const part of document.querySelectorAll('.mono')) part.hidden = !hasColors(l)
+  const image = l.kind === 'Image'
+  const parts = {
+    mono: image,
+    colored: hasColors(l) && l.kind !== 'Labels',
+    pixels: image,
+    sized: l.kind === 'Points' || l.kind === 'Labels',
+    lined: !!l.marks,
+    edged: l.kind === 'Points' || l.kind === 'Shapes',
+    dotted: l.kind === 'Points',
+    timed: l.kind === 'Tracks',
+    labeled: l.kind === 'Labels',
+    countable: l.raster?.comps === 1 && l.raster.dtype !== 'F32',
+  }
+  for (const [name, on] of Object.entries(parts)) for (const part of document.querySelectorAll(`.${name}`)) part.hidden = !on
+  rows($('tools'), toolsOf(l), (name) => element('button', { textContent: name === 'Pan' ? 'move' : name.toLowerCase(), onclick: () => use(name) }))
+  for (const button of $('tools').children) button.setAttribute('aria-pressed', button.key === tool())
+  const { style } = l
+  $('size').max = Math.max(100, style.size)
+  $('size').step = style.size < 1 ? 'any' : 1
+  put($('size'), style.size)
+  $('size-out').textContent = short(style.size)
+  $('width').max = Math.max(20, style.width)
+  put($('width'), style.width)
+  $('width-out').textContent = short(style.width)
+  put($('edge'), hex(style.edge))
+  $('filled').checked = style.filled
+  put($('symbol'), style.symbol)
+  $('tail').max = Math.max(100, style.tail)
+  put($('tail'), style.tail)
+  $('tail-out').textContent = style.tail
+  put($('kind'), l.kind)
+  if (l.kind === 'Labels') {
+    put($('label'), style.label)
+    const at = style.label ? ((style.label - 1) % 255 + 1) * 4 : 0
+    const [r, g, b, a] = blood.colors(l.id).subarray(at, at + 4)
+    $('label-color').style.background = a ? `rgb(${r}, ${g}, ${b})` : 'none'
+  }
   put($('colormap'), l.colormap)
   if (hasColors(l)) paintColors($('swatch'), l)
   $('tint').hidden = l.colormap !== 'custom'
-  put($('tint'), `#${l.tint.toString(16).padStart(6, '0')}`)
+  put($('tint'), hex(l.tint))
   $('limits').inert = !l.limits
-  if (!l.limits) return
+  if (!l.limits || !image) return
   const { lo, hi } = l.range
   const whole = l.raster?.dtype !== 'F32' && hi - lo > 1
   for (const id of ['low', 'high']) Object.assign($(id), { min: lo, max: hi, step: whole ? 1 : 'any' })
@@ -176,9 +246,34 @@ for (const id of ['low-number', 'high-number']) {
   }
 }
 $('colormap').onchange = () => change({ Colormap: { name: $('colormap').value } })
-$('tint').oninput = () => change({ Tint: { rgb: parseInt($('tint').value.slice(1), 16) } })
+$('tint').oninput = () => change({ Tint: { rgb: rgb($('tint').value) } })
 $('blending').onchange = () => change({ Blending: { name: $('blending').value } })
 $('interpolation').onchange = () => change({ Linear: { on: $('interpolation').value === 'linear' } })
 $('auto').onclick = autoContrast
 $('home').onclick = () => tell('Reset')
 $('roll').onclick = () => make({ Order: { order: [...scene.order.slice(-1), ...scene.order.slice(0, -1)] } })
+$('size').oninput = () => change({ Size: { x: $('size').valueAsNumber } })
+$('width').oninput = () => change({ Width: { x: $('width').valueAsNumber } })
+$('edge').oninput = () => change({ Edge: { rgb: rgb($('edge').value) } })
+$('filled').onchange = () => change({ Filled: { on: $('filled').checked } })
+$('symbol').onchange = () => change({ Symbol: { name: $('symbol').value } })
+$('tail').oninput = () => change({ Tail: { n: $('tail').valueAsNumber } })
+$('label').onchange = () => $('label').valueAsNumber >= 0 && change({ Label: { n: Math.trunc($('label').valueAsNumber) } })
+$('kind').onchange = () => change({ Kind: { kind: $('kind').value } })
+$('undo').onclick = () => undo(false)
+for (const button of $('new').querySelectorAll('[data-kind]')) button.onclick = () => tell({ New: { kind: button.dataset.kind } })
+
+/** Downloads a layer the way `vein save` writes it. */
+$('save').onclick = async () => {
+  const l = chosen()
+  const ending = l.kind === 'Labels' ? '.npy' : l.kind === 'Surface' ? '.obj' : '.csv'
+  try {
+    const parts = []
+    for (let n = 0; n === 0 || parts[n - 1].byteLength; n++) parts.push(await bytes(`/api/save/${n}?layer=${l.id}`))
+    const link = element('a', { href: URL.createObjectURL(new Blob(parts)), download: l.name.replace(/\.\w+$/, '') + ending })
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000)
+  } catch (error) {
+    trouble(error.message)
+  }
+}

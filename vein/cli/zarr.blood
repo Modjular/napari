@@ -725,3 +725,18 @@ pub fn read_inner(a: Array, index: [u8], at: [u64], inner: u64) -> Option<Vec<u8
     } catch { e => fail vein.Bad.of_io(e, path) }
     .Some(decode(a, move stored)?)
 }
+
+/// The segmentations OME-NGFF keeps in the folder `labels` of an image.
+pub fn label_images(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let folder = std.path.join(dir, "labels")
+    let out: Vec<str> = []
+    if !(std.sys.Fs.exists(folder) ?? false) { return move out }
+    let found = node(folder) catch { _ => return move out }
+    let .Some(.Group(attrs)) = move found else { return move out }
+    let .Some(names) = attrs.get_view("labels") else { return move out }
+    for i in 0..names.len() {
+        // A name must not lead out of the folder.
+        if names.at_view(i) is .Some(name) && name.as_str() is .Some(text) && !text.contains("..") && !text.starts_with("/") { out.push(std.path.join(folder, text)) }
+    }
+    move out
+}

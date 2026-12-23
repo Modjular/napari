@@ -4,7 +4,7 @@
 import * as blood from './blood.js'
 import * as gpu from './gpu.js'
 import { $, Refused, bytes, client, follow, notice, post, trouble } from './link.js'
-import { autoContrast, removeSelected, showPanel, showProbe, toggleSelected } from './panel.js'
+import { autoContrast, pick, remove, showPanel, showProbe, toggleSelected, tool, undo, use } from './panel.js'
 
 const canvas = $('view')
 let session = ''
@@ -64,6 +64,8 @@ export function send(path, body) {
 // ── Pointer and keys ────────────────────────────────────────────────────────────────────────
 
 const pointers = new Map()
+/** The pointer a tool holds, when it is not the camera that moves. */
+let held = null
 const place = (event) => {
   const box = canvas.getBoundingClientRect()
   return [event.clientX - box.left, event.clientY - box.top]
@@ -77,7 +79,13 @@ const middle = () => {
 canvas.onpointerdown = (event) => {
   if (event.button > 1) return
   canvas.setPointerCapture(event.pointerId)
-  pointers.set(event.pointerId, place(event))
+  const at = place(event)
+  if (event.button === 0 && tool() !== 'Pan' && !pointers.size && held === null) {
+    if (tool() === 'Pick') return pick()
+    held = event.pointerId
+    return tell({ Press: { x: at[0], y: at[1], more: event.shiftKey } })
+  }
+  pointers.set(event.pointerId, at)
 }
 canvas.onpointermove = (event) => {
   const at = place(event)
@@ -88,11 +96,25 @@ canvas.onpointermove = (event) => {
     tell({ Pan: { dx: after.x - before.x, dy: after.y - before.y } })
     if (before.spread > 0 && after.spread > 0) zoom([after.x, after.y], after.spread / before.spread)
   }
+  // Paths and polygons follow the pointer between clicks too.
+  if (tool() !== 'Pan') {
+    const steps = event.getCoalescedEvents?.() ?? []
+    for (const step of steps.length ? steps : [event]) {
+      const [x, y] = place(step)
+      tell({ Drag: { x, y } })
+    }
+  }
   tell({ Point: { x: at[0], y: at[1] } })
 }
-canvas.onpointerup = canvas.onpointercancel = (event) => pointers.delete(event.pointerId)
+canvas.onpointerup = canvas.onpointercancel = (event) => {
+  pointers.delete(event.pointerId)
+  if (held !== event.pointerId) return
+  held = null
+  const [x, y] = place(event)
+  tell({ Release: { x, y } })
+}
 canvas.onpointerleave = () => tell('Leave')
-canvas.ondblclick = (event) => zoom(place(event), event.altKey ? 0.5 : 2)
+canvas.ondblclick = (event) => tool() !== 'Pan' ? tell('Finish') : zoom(place(event), event.altKey ? 0.5 : 2)
 
 let turned = 0
 canvas.addEventListener('wheel', (event) => {
@@ -112,6 +134,10 @@ canvas.addEventListener('wheel', (event) => {
 }, { passive: false })
 
 addEventListener('keydown', (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && !event.target.matches?.('input[type=text]')) {
+    event.preventDefault()
+    return undo(event.shiftKey)
+  }
   if (event.ctrlKey || event.metaKey) return
   const typing = event.target.matches?.('input, select')
   if (event.altKey) {
@@ -132,7 +158,10 @@ addEventListener('keydown', (event) => {
     '=': () => zoom(middle, 1.25),
     '-': () => zoom(middle, 0.8),
     v: toggleSelected,
-    Delete: removeSelected,
+    Delete: remove,
+    Backspace: remove,
+    Enter: () => tell('Finish'),
+    Escape: () => use('Pan'),
     c: autoContrast,
   }[event.key]
   if (!does) return

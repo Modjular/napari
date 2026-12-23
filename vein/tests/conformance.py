@@ -7,6 +7,7 @@ binary and checks every full resolution tile, plus the computed overview levels.
     python tests/conformance.py build/vein
 """
 
+import io
 import json
 import os
 import re
@@ -232,13 +233,22 @@ def wire(data):
     data = data.astype(data.dtype.newbyteorder('='))
     if data.dtype.kind == 'b':
         return data.astype('u1')
-    if data.dtype.str[1:] in ('u8', 'i8', 'f2', 'f8'):
+    if data.dtype.str[1:] in ('f2', 'f8'):
         return data.astype('f4')
+    if names_things(data):
+        return data.astype('u4')
     return data
 
 
+def names_things(data):
+    """napari's guess which images are labels."""
+    return data.dtype.kind in 'iu' and data.dtype.itemsize >= 4
+
+
 def halved(plane, rgb):
-    """The 2 by 2 means, repeating the last row and column at odd edges."""
+    """The 2 by 2 means, repeating the last row and column at odd edges; labels are picked."""
+    if names_things(plane):
+        return plane[::2, ::2]
     pad = [(0, plane.shape[0] % 2), (0, plane.shape[1] % 2)] + [(0, 0)] * rgb
     p = np.pad(plane, pad, mode='edge')
     p = p.astype('f8')
@@ -268,6 +278,11 @@ class Server:
         except urllib.error.HTTPError as error:
             raise RuntimeError(f'{path}: {error.code} {error.read().decode()}') from None
 
+    def post(self, path, body):
+        headers = {'Authorization': f'Bearer {self.token}', 'Content-Type': 'application/json'}
+        with urllib.request.urlopen(urllib.request.Request(self.base + path, json.dumps(body).encode(), headers), timeout=WAIT) as answer:
+            return answer.read()
+
     def plane(self, layer, level, index):
         meta = self.meta['layers'][layer]
         h, w = (meta['levels'][level][k] for k in 'hw')
@@ -296,7 +311,8 @@ def read_scene(server):
         levels = [{'h': shape[-2], 'w': shape[-1], 'derived': False} for shape in raster['levels']]
         while max(levels[-1]['h'], levels[-1]['w']) > TILE:
             levels.append({'h': (levels[-1]['h'] + 1) // 2, 'w': (levels[-1]['w'] + 1) // 2, 'derived': True})
-        layers.append({'dtype': DTYPES[raster['dtype']], 'comps': raster['comps'], 'lead': raster['levels'][0][:-2], 'levels': levels})
+        dtype = 'uint32' if layer['kind'] == 'Labels' else DTYPES[raster['dtype']]
+        layers.append({'dtype': dtype, 'comps': raster['comps'], 'lead': raster['levels'][0][:-2], 'levels': levels})
     return {'layers': layers}
 
 
@@ -354,26 +370,160 @@ def check(binary, name, path, expect):
         server.close()
 
 
+def numpy_cases(root):
+    for name, data in (
+        ('u2', smooth((3, 600, 700), 'u2')), ('be_f8', smooth((300, 520), 'f8').astype('>f8')), ('i8', smooth((2, 90, 80), 'i8')),
+        ('rgb', smooth((200, 300, 3), 'u1')),
+    ):
+        path = root / f'numpy_{name}.npy'
+        np.save(path, data)
+        yield f'numpy_{name}', path, data
+
+
+def saved(server, layer=''):
+    """The file `vein save` writes."""
+    parts = []
+    while not parts or parts[-1]:
+        parts.append(server.get(f'/api/save/{len(parts)}?layer={layer}'))
+    return b''.join(parts)
+
+
+def brush(shape, path, radius):
+    """The pixels whose middle is within `radius` of a line."""
+    y, x = np.indices(shape)
+    (y0, x0), (y1, x1) = path[0], path[-1]
+    dy, dx = y1 - y0, x1 - x0
+    long = dy * dy + dx * dx
+    t = np.clip(((y - y0) * dy + (x - x0) * dx) / long, 0, 1) if long else 0
+    return (y - y0 - t * dy) ** 2 + (x - x0 - t * dx) ** 2 <= radius * radius
+
+
+def flood(plane, y, x, value):
+    """Fills like a paint bucket, by growing until nothing changes."""
+    same = plane == plane[y, x]
+    done = np.zeros_like(same)
+    done[y, x] = True
+    while True:
+        grown = done.copy()
+        grown[1:] |= done[:-1]
+        grown[:-1] |= done[1:]
+        grown[:, 1:] |= done[:, :-1]
+        grown[:, :-1] |= done[:, 1:]
+        grown &= same
+        if np.array_equal(grown, done):
+            break
+        done = grown
+    plane[done] = value
+
+
+def check_painting(binary, root):
+    """Paints, fills, takes back and saves, and does the same with numpy."""
+    want = np.zeros((5, 700, 600), 'i8')
+    want[1:4, 100:400, 50:300] = 7
+    path = root / 'painted.npy'
+    np.save(path, want)
+    server = Server(binary, path)
+    try:
+        want = want.astype('u4')
+        history = [want.copy()]
+
+        def edit(**one):
+            server.post('/api/edit', {'client': 'test', 'edits': [one]})
+
+        for step in range(14):
+            row, col = [(1, 2), (1, 2), (0, 2), (2, 1)][step % 4]
+            at = [int(rng.integers(n)) for n in want.shape]
+            cut = tuple(slice(None) if i in (row, col) else k for i, k in enumerate(at))
+            plane = want[cut] if row < col else want[cut].T
+            value = int(rng.integers(1, 2**32 - 2))
+            if step % 5 == 4:
+                y, x = (int(rng.integers(n)) for n in plane.shape)
+                edit(Fill={'layer': 1, 'row': row, 'col': col, 'at': at, 'y': y, 'x': x, 'value': value})
+                flood(plane, y, x, value)
+            else:
+                ends = [[float(rng.uniform(-20, n + 20)) for n in plane.shape] for _ in range(1 + step % 2)]
+                radius = float(rng.uniform(0.6, 40))
+                path_ = [v for p in ends for v in p]
+                edit(Paint={'layer': 1, 'stroke': {'row': row, 'col': col, 'at': at, 'path': path_, 'radius': radius, 'value': value, 'first': True}})
+                plane[brush(plane.shape, ends, radius)] = value
+            history.append(want.copy())
+        for step, back in (('Undo', 13), ('Undo', 12), ('Redo', 13)):
+            edit(**{step: {'layer': 1}})
+            want = history[back]
+            got = np.load(io.BytesIO(saved(server)))
+            assert got.dtype == 'u4' and np.array_equal(got, want), f'step {back}: {(got != want).sum()} labels differ'
+        server.meta = read_scene(server)
+        assert np.array_equal(server.plane(0, 1, (2,)), want[2, ::2, ::2]), 'overview of paint'
+        assert np.array_equal(np.load(path), history[0]), 'the file itself never changes'
+    finally:
+        server.close()
+
+
+def check_positions(binary, root):
+    """Opens files of positions, saves them again and compares the numbers."""
+    points = np.c_[np.arange(20) % 4, rng.uniform(0, 90, (20, 2))]
+    np.save(root / 'points.npy', points)
+    vectors = rng.normal(0, 30, (15, 2, 3))
+    np.save(root / 'vectors.npy', vectors)
+    shapes = 'index,shape-type,vertex-index,axis-0,axis-1\n' + ''.join(
+        f'{i},{kind},{k},{y},{x}\n'
+        for i, (kind, n) in enumerate((('polygon', 6), ('rectangle', 4), ('ellipse', 4), ('line', 2), ('path', 3)))
+        for k, (y, x) in enumerate(rng.uniform(0, 50, (n, 2)))
+    )
+    (root / 'shapes.csv').write_text(shapes)
+    tracks = 'track_id,t,y,x\n' + ''.join(f'{i},{t},{i * 3.5},{t * 2.25}\n' for i in range(4) for t in range(5))
+    (root / 'tracks.csv').write_text(tracks)
+    (root / 'mesh.obj').write_text('v 1 2 3\nv 4 5 6.5\nv 7 8 10\nv 0 0 0\nf 1 2 3 4\n')
+
+    def numbers(text):
+        return np.array([[float(c) for c in line.split(',') if re.match(r'^-?[\d.]', c)] for line in text.strip().split('\n')[1:]])
+
+    def reopen(name, second):
+        """Saves what `name` opens as, and what that file opens as."""
+        for file in (root / name, second):
+            server = Server(binary, file)
+            try:
+                text = saved(server).decode()
+            finally:
+                server.close()
+            second.write_text(text)
+        return text
+
+    got = numbers(reopen('points.npy', root / 'a.csv'))
+    assert np.array_equal(got[:, 1:], points), 'points'
+    got = numbers(reopen('vectors.npy', root / 'b.csv'))
+    assert np.allclose(got[:, 1:], vectors.reshape(15, 6), atol=1e-9), 'vectors'
+    assert reopen('shapes.csv', root / 'c.csv') == shapes, 'shapes'
+    assert np.array_equal(numbers(reopen('tracks.csv', root / 'd.csv')), numbers(tracks)), 'tracks'
+    mesh = reopen('mesh.obj', root / 'e.obj')
+    assert mesh.split() == 'v 1.0 2.0 3.0 v 4.0 5.0 6.5 v 7.0 8.0 10.0 v 0.0 0.0 0.0 f 1 2 3 f 1 3 4'.split(), 'mesh'
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     only = sys.argv[2] if len(sys.argv) > 2 else ''
     root = Path(tempfile.mkdtemp(prefix='vein-'))
     try:
-        cases = [c for make in (tiff_cases, zarr_cases, raster_cases) for c in make(root) if only in c[0]]
+        cases = [c for make in (tiff_cases, zarr_cases, raster_cases, numpy_cases) for c in make(root) if only in c[0]]
+        extra = [f for f in (check_painting, check_positions) if only in f.__name__]
 
         def run(case):
             try:
-                check(binary, *case)
+                if callable(case):
+                    case(binary, root)
+                else:
+                    check(binary, *case)
             except Exception as error:  # noqa: BLE001
-                return f'{case[0]}: {error}'
+                return f'{case.__name__ if callable(case) else case[0]}: {error}'
 
         with ThreadPoolExecutor(3) as pool:
-            failures = [f for f in pool.map(run, cases) if f]
+            failures = [f for f in pool.map(run, cases + extra) if f]
     finally:
         shutil.rmtree(root)
     for failure in failures:
         print('FAIL', failure)
-    print(f'{len(cases) - len(failures)} of {len(cases)} images match')
+    total = len(cases) + len(extra)
+    print(f'{total - len(failures)} of {total} checks pass')
     return bool(failures)
 
 

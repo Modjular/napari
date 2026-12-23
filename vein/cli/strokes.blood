@@ -1,0 +1,159 @@
+/// Draws a [[vein.core.Sketch]] in software, as the second half of `web/static/gpu.js` does with
+/// shaders. Keep them alike.
+namespace vein
+
+/// A transparent picture with the colors already multiplied by their opacity, and how far away
+/// each pixel is.
+pub struct Film { pub w: u64, pub h: u64, pub ink: Vec<f32>, pub deep: Vec<f32> }
+
+pub fn Film.new(w: u64, h: u64) -> Film { Film { w, h, ink: Vec.filled<f32>(w * h * 4, 0.0), deep: Vec.filled<f32>(w * h, std.f32.INFINITY) } }
+
+/// Rows drawn together.
+priv const BAND_ROWS: u64 = 16
+
+/// Draws triangles, then strokes. With `solid` nearer things hide farther ones and triangles are
+/// shaded by how they face the eye.
+pub fn Film.draw(mut f: Film, s: vein.core.Sketch, solid: bool) needs { std.tasks.Tasks } {
+    let w = f.w
+    // Color and depth side by side, so that a band is one slice.
+    let both = Vec.filled<f32>(w * f.h * 5, 0.0)
+    for i in 0..w * f.h {
+        for c in 0u64..4 { both[i * 5 + c] = f.ink[i * 4 + c] }
+        both[i * 5 + 4] = f.deep[i]
+    }
+    std.tasks.par_for_chunks_mut(mut both.view_of_mut(), w * 5 * BAND_ROWS, |band: u64, mut part: [f32]| -> () {
+        let top = band * BAND_ROWS
+        let rows = part.len() / 5 / w
+        for t in 0..s.corners.len() / vein.core.CORNER / 3 { triangle(s.corners, t * 3 * vein.core.CORNER, solid, top, rows, w, mut part) }
+        for t in 0..s.strokes.len() / vein.core.STROKE { stroke(s.strokes, t * vein.core.STROKE, solid, top, rows, w, mut part) }
+    })
+    for i in 0..w * f.h {
+        for c in 0u64..4 { f.ink[i * 4 + c] = both[i * 5 + c] }
+        f.deep[i] = both[i * 5 + 4]
+    }
+}
+
+priv fn float(raw: [u8], at: u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(raw, at)).to_f64() }
+
+/// Puts a color, already multiplied by its opacity, over what is there.
+priv fn over(mut part: [f32], at: u64, color: [f64; 4], z: f64, solid: bool) {
+    if color[3] <= 0.0 { return }
+    if solid {
+        if z > part[at + 4].to_f64() { return }
+        if color[3] > 0.5 { part[at + 4] = z.to_f32() }
+    }
+    for c in 0u64..4 { part[at + c] = (color[c] + part[at + c].to_f64() * (1.0 - color[3])).to_f32() }
+}
+
+priv fn stroke(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64, mut part: [f32]) {
+    let (ax, ay, az) = (float(raw, from), float(raw, from + 4), float(raw, from + 8))
+    let (bx, by, bz) = (float(raw, from + 12), float(raw, from + 16), float(raw, from + 20))
+    let half = float(raw, from + 24)
+    let border = float(raw, from + 28)
+    let symbol = float(raw, from + 32).to_u64()
+    let reach = half + 1.0
+    let first = std.num.max(std.f64.floor(std.num.min(ay, by) - reach), top.to_f64())
+    let last = std.num.min(std.f64.ceil(std.num.max(ay, by) + reach), (top + rows).to_f64())
+    if first >= last { return }
+    let (dx, dy) = (bx - ax, by - ay)
+    let long = dx * dx + dy * dy
+    let inside = raw[from + 39].to_f64() / 255.0
+    for y in first.to_u64()..last.to_u64() {
+        let py = y.to_f64() + 0.5
+        // Long slanted lines are far from most of their box.
+        let low = std.num.min(ax, bx)
+        let high = std.num.max(ax, bx)
+        if std.f64.abs(dy) > 1.0 {
+            let (s, t) = (ax + dx * (py - reach - ay) / dy, ax + dx * (py + reach - ay) / dy)
+            low = std.num.max(low, std.num.min(s, t) - reach)
+            high = std.num.min(high, std.num.max(s, t) + reach)
+        }
+        let left = std.num.max(std.f64.floor(low - reach), 0.0)
+        let right = std.num.min(std.f64.ceil(high + reach), w.to_f64())
+        if left >= right { continue }
+        for x in left.to_u64()..right.to_u64() {
+            let px = x.to_f64() + 0.5
+            let t = if long > 0.0 { std.num.clamp(((px - ax) * dx + (py - ay) * dy) / long, 0.0, 1.0) } else { 0.0 }
+            let (ex, ey) = (std.f64.abs(px - ax - dx * t), std.f64.abs(py - ay - dy * t))
+            let d = match symbol {
+                1 => std.num.max(ex, ey) - half,
+                2 => std.num.max(std.num.min(ex, ey) - half * 0.3, std.num.max(ex, ey) - half),
+                _ => std.f64.sqrt(ex * ex + ey * ey) - half,
+            }
+            let covered = std.num.clamp(0.5 - d, 0.0, 1.0)
+            if covered == 0.0 { continue }
+            let inner = if border > 0.0 { std.num.clamp(0.5 - d - border, 0.0, 1.0) } else { 1.0 }
+            let color: [f64; 4] = [0.0, 0.0, 0.0, (inside * inner + 1.0 - inner) * covered]
+            for c in 0u64..3 {
+                color[c] = (raw[from + 36 + c].to_f64() * inside * inner + raw[from + 40 + c].to_f64() * (1.0 - inner)) / 255.0 * covered
+            }
+            over(mut part, ((y - top) * w + x) * 5, color, az + (bz - az) * t, solid)
+        }
+    }
+}
+
+/// Pixels whose middle is inside, as a GPU does it.
+priv fn triangle(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64, mut part: [f32]) {
+    let x: [f64; 3] = [0.0, 0.0, 0.0]
+    let y: [f64; 3] = [0.0, 0.0, 0.0]
+    let z: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3 {
+        x[i] = float(raw, from + i * 16)
+        y[i] = float(raw, from + i * 16 + 4)
+        z[i] = float(raw, from + i * 16 + 8)
+    }
+    let first = std.num.max(std.f64.ceil(std.num.min(y[0], std.num.min(y[1], y[2])) - 0.5), top.to_f64())
+    let last = std.num.min(std.f64.ceil(std.num.max(y[0], std.num.max(y[1], y[2])) - 0.5), (top + rows).to_f64())
+    if first >= last { return }
+    let area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])
+    if area == 0.0 { return }
+    let shade: f64 = 1.0
+    if solid {
+        // Faces turned to the eye are brightest.
+        let (nx, ny) = ((y[1] - y[0]) * (z[2] - z[0]) - (z[1] - z[0]) * (y[2] - y[0]), (z[1] - z[0]) * (x[2] - x[0]) - (x[1] - x[0]) * (z[2] - z[0]))
+        shade = 0.3 + 0.7 * std.f64.abs(area) / std.f64.sqrt(nx * nx + ny * ny + area * area)
+    }
+    for row in first.to_u64()..last.to_u64() {
+        let py = row.to_f64() + 0.5
+        let low = std.f64.INFINITY
+        let high = std.f64.NEG_INFINITY
+        for i in 0u64..3 {
+            let k = (i + 1) % 3
+            if (y[i] <= py) == (y[k] <= py) { continue }
+            let cut = x[i] + (x[k] - x[i]) * (py - y[i]) / (y[k] - y[i])
+            low = std.num.min(low, cut)
+            high = std.num.max(high, cut)
+        }
+        let left = std.num.max(std.f64.ceil(low - 0.5), 0.0)
+        let right = std.num.min(std.f64.ceil(high - 0.5), w.to_f64())
+        if left >= right { continue }
+        for col in left.to_u64()..right.to_u64() {
+            let px = col.to_f64() + 0.5
+            let b = ((px - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (py - y[0])) / area
+            let c = ((x[1] - x[0]) * (py - y[0]) - (px - x[0]) * (y[1] - y[0])) / area
+            let a = 1.0 - b - c
+            let color: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+            for k in 0u64..3 { color[k] = (raw[from + 12 + k].to_f64() * a + raw[from + 28 + k].to_f64() * b + raw[from + 44 + k].to_f64() * c) / 255.0 * shade }
+            over(mut part, ((row - top) * w + col) * 5, color, a * z[0] + b * z[1] + c * z[2], solid)
+        }
+    }
+}
+
+/// Puts a film over a picture of RGBA bytes.
+pub fn Film.lay(f: Film, opacity: f64, blending: str, mut out: Vec<u8>) {
+    for i in 0..f.w * f.h {
+        let a = f.ink[i * 4 + 3].to_f64()
+        if a == 0.0 { continue }
+        for c in 0u64..3 {
+            let new = f.ink[i * 4 + c].to_f64()
+            let old = out[i * 4 + c].to_f64() / 255.0
+            let mixed = match blending {
+                "additive" => old + new * opacity,
+                "minimum" => std.num.min(old, new + 1.0 - a),
+                "opaque" => new + old * (1.0 - a),
+                _ => new * opacity + old * (1.0 - a * opacity),
+            }
+            out[i * 4 + c] = std.f64.round(std.num.clamp(mixed, 0.0, 1.0) * 255.0).to_u8()
+        }
+    }
+}

@@ -41,8 +41,14 @@ pub fn swap_items(mut bytes: [u8], size: u64) {
     }
 }
 
-/// Converts little-endian samples of type `s` to its wire type.
-pub fn to_wire(move bytes: Vec<u8>, s: Sample) -> Vec<u8> {
+/// Converts little-endian samples of type `s` to its wire type. Labels of 64 bits keep the lower
+/// 32, which no label anyone painted exceeds.
+pub fn to_wire(move bytes: Vec<u8>, s: Sample, labels: bool) -> Vec<u8> {
+    if labels && s.size() == 8 {
+        let out = Vec<u8>.with_capacity(bytes.len() / 2)
+        for i in 0..bytes.len() / 8 { out.push_u32_le(std.bytes.load_u32_le(bytes, i * 8)) }
+        return move out
+    }
     if s.wire().size() == s.size() && s != .Bool { return move bytes }
     if s == .Bool {
         for b in mut bytes { if b != 0 { b = 1 } }

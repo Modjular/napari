@@ -1,8 +1,8 @@
 /// Reading: every open image behind one cache of decoded chunks.
 namespace vein
 
-/// One layer of the viewer: a source, or one channel of it. The scene numbers its layers from 1 in
-/// this order.
+/// What one layer shows: a source, or one channel of it. `vein.core.Raster.source` counts these
+/// from 1.
 @derive(Copy)
 pub struct Channel { pub source: u64, pub channel: Option<u64> }
 
@@ -17,40 +17,19 @@ priv const LOCKS: u64 = 64
 /// Every open image, with the decoded chunks they share.
 pub struct Library {
     pub sources: Vec<Source>,
-    pub layers: Vec<Channel>,
+    pub channels: Vec<Channel>,
     priv cache: Mutex<cache.Cache<Key, Vec<u8>>>,
     /// Held while a chunk is decoded, so two requests never decode the same one.
     priv busy: Vec<Mutex<u64>>,
 }
 
-
-/// Opens `paths`. `split` names an axis to show as one layer per channel, counted as numpy does.
-pub fn Library.open(paths: [str], split: Option<i64>, cache_bytes: u64) -> Library needs { std.sys.Fs } fails { Bad } {
-    let sources: Vec<Source> = []
-    let layers: Vec<Channel> = []
-    for path in paths {
-        let s = open_source(path)?
-        if split is .Some(axis) {
-            let rank = s.levels[0].shape.len().to_i64()
-            let at = if axis < 0 { axis + rank } else { axis }
-            if at < 0 || at >= s.axes.len().to_i64() - 2 {
-                fail bad("--channel-axis $axis does not name a leading axis of $path")
-            }
-            s.channel_axis = .Some(at.to_u64())
-        }
-        if s.channel_axis is .Some(c) {
-            for i in 0..s.levels[0].shape[c] { layers.push(Channel { source: sources.len(), channel: .Some(i) }) }
-        } else {
-            layers.push(Channel { source: sources.len(), channel: .None })
-        }
-        sources.push(move s)
-    }
+pub fn Library.new(move sources: Vec<Source>, move channels: Vec<Channel>, cache_bytes: u64) -> Library fails { Bad } {
     let store = cache.Cache.new<Key, Vec<u8>>(cache.Config { max_weight: cache_bytes }) catch {
         _ => fail bad("the cache size must be larger than zero"),
     }
     let busy = Vec.new_linear<Mutex<u64>>()
     for i in 0..LOCKS { busy.push_linear(Mutex.new(i)) }
-    Library { sources, layers, cache: Mutex.new(move store), busy: move busy }
+    Library { sources, channels, cache: Mutex.new(move store), busy: move busy }
 }
 
 pub fn Library.close(move lib: Library) {
@@ -63,16 +42,24 @@ pub fn Library.close(move lib: Library) {
 
 /// A flat cut through a source: the axes that become rows and columns, and a full resolution
 /// position on every axis, which those two ignore.
-pub struct Plane { pub source: u64, pub row: u64, pub col: u64, pub at: Vec<u64>, pub levels: Vec<vein.core.Level> }
+pub struct Plane {
+    pub source: u64,
+    /// Lower resolutions pick pixels instead of averaging them.
+    pub picked: bool,
+    pub row: u64,
+    pub col: u64,
+    pub at: Vec<u64>,
+    pub levels: Vec<vein.core.Level>,
+}
 
-priv fn Library.channel(lib: Library, layer: u64) -> Channel fails { Bad } {
-    if layer == 0 || layer > lib.layers.len() { fail bad("no such layer") }
-    lib.layers[layer - 1]
+priv fn Library.channel(lib: Library, number: u64) -> Channel fails { Bad } {
+    if number == 0 || number > lib.channels.len() { fail bad("no such image") }
+    lib.channels[number - 1]
 }
 
 /// The cut a viewer names by a layer's own axes, which leave out the channel axis.
-pub fn Library.plane(lib: Library, layer: u64, row: u64, col: u64, index: [u64]) -> Plane fails { Bad } {
-    let Channel { source, channel } = lib.channel(layer)?
+pub fn Library.plane(lib: Library, number: u64, row: u64, col: u64, index: [u64], picked: bool) -> Plane fails { Bad } {
+    let Channel { source, channel } = lib.channel(number)?
     let s = lib.sources[source]
     let at = index.to_vec()
     let (r, c) = (row, col)
@@ -86,7 +73,7 @@ pub fn Library.plane(lib: Library, layer: u64, row: u64, col: u64, index: [u64])
     at[r] = 0
     at[c] = 0
     for i in 0..rank { if at[i] >= s.levels[0].shape[i] { fail bad("index out of range") } }
-    Plane { source, row: r, col: c, at, levels: s.raster(.None).pyramid(r, c) }
+    Plane { source, picked, row: r, col: c, at, levels: s.raster(.None).pyramid(r, c) }
 }
 
 /// The pixels of a source as the viewer plans them, without the axis `drop`.
@@ -97,7 +84,7 @@ pub fn Source.raster(s: Source, drop: Option<u64>) -> vein.core.Raster {
         for i in 0..s.axes.len() { if !(drop is .Some(d) && d == i) { shape.push(l.shape[i]) } }
         levels.push(shape)
     }
-    vein.core.Raster { dtype: s.sample.wire(), comps: s.comps, levels }
+    vein.core.Raster { source: 0, dtype: s.wire(), comps: s.comps, levels }
 }
 
 /// Pixels of a tile and its size.
@@ -114,7 +101,7 @@ pub fn Library.tile(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Til
 }
 
 /// Height and width of a tile, cropped to the level.
-priv fn extent(l: vein.core.Level, ty: u64, tx: u64) -> (u64, u64) {
+pub fn extent(l: vein.core.Level, ty: u64, tx: u64) -> (u64, u64) {
     let (top, left) = (ty * vein.core.TILE, tx * vein.core.TILE)
     (
         if top >= l.h { 0 } else { std.num.min(l.h - top, vein.core.TILE) },
@@ -124,7 +111,7 @@ priv fn extent(l: vein.core.Level, ty: u64, tx: u64) -> (u64, u64) {
 
 priv fn Library.pixels(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
     if p.levels[level].derived { return lib.halved(p, level, ty, tx)? }
-    to_wire(lib.gather(p, level, ty, tx)?, lib.sources[p.source].sample)
+    to_wire(lib.gather(p, level, ty, tx)?, lib.sources[p.source].sample, lib.sources[p.source].labels)
 }
 
 /// Assembles a tile from the stored chunks it overlaps, in the file's own sample type.
@@ -185,12 +172,12 @@ priv fn Library.gather(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> 
 @overflow(wrap)
 priv fn Library.halved(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
     let s = lib.sources[p.source]
-    let plane = p.row * 64 + p.col
+    let plane = (p.row * 64 + p.col) * 2 + (if p.picked { 1 } else { 0 })
     for i in 0..p.at.len() { plane = plane * s.levels[0].shape[i] + p.at[i] }
     let across = p.levels[level].w / vein.core.TILE + 1
     let key = Key { source: p.source, level, part: .Tile, plane, at: ty * across + tx }
     if lib.recall(key) is .Some(hit) { return move hit }
-    let kind = s.sample.wire()
+    let kind = s.wire()
     let (h, w) = extent(p.levels[level], ty, tx)
     let out = Vec.zeroed_u8(h * w * s.comps * kind.size())
     for qy in 0u64..2 {
@@ -199,7 +186,7 @@ priv fn Library.halved(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> 
             if ch == 0 || cw == 0 { continue }
             let part = lib.pixels(p, level - 1, ty * 2 + qy, tx * 2 + qx)?
             let to = qy * vein.core.TILE / 2 * w + qx * vein.core.TILE / 2
-            halve(part, ch, cw, s.comps, kind, mut out, to, w)
+            if p.picked { pick(part, ch, cw, kind.size(), mut out, to, w) } else { halve(part, ch, cw, s.comps, kind, mut out, to, w) }
         }
     }
     lib.keep(key, out.clone())
@@ -216,7 +203,7 @@ pub fn Library.plane_range(lib: Library, p: Plane) -> Option<(f64, f64)> needs {
     let rows = (p.levels[level].h + vein.core.TILE - 1) / vein.core.TILE
     let cols = (p.levels[level].w + vein.core.TILE - 1) / vein.core.TILE
     let (ny, nx) = (std.num.min(rows, 4), std.num.min(cols, 4))
-    let kind = lib.sources[p.source].sample.wire()
+    let kind = lib.sources[p.source].wire()
     let lo = std.f64.INFINITY
     let hi = std.f64.NEG_INFINITY
     for j in 0..ny {
@@ -237,8 +224,8 @@ pub fn Library.plane_range(lib: Library, p: Plane) -> Option<(f64, f64)> needs {
 
 /// The contrast limits a layer opens with, as napari picks them: the whole range for bytes,
 /// otherwise the extremes of the first, middle and last plane.
-pub fn Library.first_range(lib: Library, layer: u64) -> (f64, f64) needs { std.sys.Fs } fails { Bad } {
-    let s = lib.sources[lib.channel(layer)?.source]
+pub fn Library.first_range(lib: Library, number: u64) -> (f64, f64) needs { std.sys.Fs } fails { Bad } {
+    let s = lib.sources[lib.channel(number)?.source]
     if s.sample == .U8 { return (0.0, 255.0) }
     if s.sample == .Bool { return (0.0, 1.0) }
     let lo = std.f64.INFINITY
@@ -251,7 +238,7 @@ pub fn Library.first_range(lib: Library, layer: u64) -> (f64, f64) needs { std.s
         }
         let rank = index.len()
         if part > 0 && rank == 2 { break }
-        if lib.plane_range(lib.plane(layer, rank - 2, rank - 1, index)?)? is .Some((a, b)) {
+        if lib.plane_range(lib.plane(number, rank - 2, rank - 1, index, false)?)? is .Some((a, b)) {
             if a < lo { lo = a }
             if b > hi { hi = b }
         }

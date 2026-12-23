@@ -1,0 +1,109 @@
+/// Painting labels. The server owns the pixels; windows stamp the same strokes on the tiles they
+/// already have, so paint shows at once.
+namespace vein.core
+
+/// A piece of a brush stroke on one slice: a thick line with round ends through `path`.
+@derive(std.Json, Eq)
+pub struct Stroke {
+    /// The layer's own axes that were rows and columns, and the data position on all others.
+    pub row: u64,
+    pub col: u64,
+    pub at: Vec<u64>,
+    /// Rows and columns in turn, in data units.
+    pub path: Vec<f64>,
+    pub radius: f64,
+    pub value: u64,
+    /// The first piece since the brush went down; undo takes back everything from here on.
+    pub first: bool,
+}
+
+/// Pixels `x0..x1` of row `y`.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Run { pub y: u64, pub x0: u64, pub x1: u64 }
+
+/// Whether every number makes sense, so nothing else has to check.
+pub fn Stroke.fits(s: Stroke, shape: [u64]) -> bool {
+    if s.at.len() != shape.len() || s.row >= shape.len() || s.col >= shape.len() || s.row == s.col { return false }
+    for i in 0..shape.len() { if i != s.row && i != s.col && s.at[i] >= shape[i] { return false } }
+    for x in s.path { if !x.is_finite() || std.f64.abs(x) > 1.0e9 { return false } }
+    s.path.len() >= 2 && s.path.len() % 2 == 0 && s.radius >= 0.0 && s.radius <= 100000.0
+}
+
+/// The pixels a stroke covers, by row, within the `h` by `w` pixels from (`top`, `left`) of a
+/// level that shrinks rows by `fy` and columns by `fx`. A pixel of a lower level stands for the
+/// first of those it covers.
+pub fn Stroke.runs(s: Stroke, top: u64, left: u64, h: u64, w: u64, fy: f64, fx: f64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let r = std.num.max(s.radius, 0.5)
+    let n = s.path.len() / 2
+    let low = std.f64.INFINITY
+    let high = std.f64.NEG_INFINITY
+    for i in 0..n {
+        low = std.num.min(low, s.path[i * 2] - r)
+        high = std.num.max(high, s.path[i * 2] + r)
+    }
+    let first = std.num.max(std.f64.ceil(low / fy), top.to_f64())
+    let last = std.num.min(std.f64.floor(high / fy), (top + h).to_f64() - 1.0)
+    if first > last || w == 0 { return move out }
+    for y in first.to_u64()..last.to_u64() + 1 {
+        let row = y.to_f64() * fy
+        for i in 0..std.num.max(n - 1, 1) {
+            let k = if i + 1 < n { i + 1 } else { i }
+            let (a, b) = across(row, r, s.path[i * 2], s.path[i * 2 + 1], s.path[k * 2], s.path[k * 2 + 1]) ?? continue
+            let from = std.num.max(std.f64.ceil(a / fx), left.to_f64())
+            let to = std.num.min(std.f64.floor(b / fx), (left + w).to_f64() - 1.0)
+            if from <= to { out.push(Run { y: y - top, x0: from.to_u64() - left, x1: to.to_u64() + 1 - left }) }
+        }
+    }
+    move out
+}
+
+/// The columns where row `y` is within `r` of the line from (`y0`, `x0`) to (`y1`, `x1`). The
+/// shape is convex, so they are one interval: the ends of the two discs and of the band between.
+priv fn across(y: f64, r: f64, y0: f64, x0: f64, y1: f64, x1: f64) -> Option<(f64, f64)> {
+    let a = std.f64.INFINITY
+    let b = std.f64.NEG_INFINITY
+    for (cy, cx) in [(y0, x0), (y1, x1)] {
+        let d = r * r - (y - cy) * (y - cy)
+        if d < 0.0 { continue }
+        a = std.num.min(a, cx - std.f64.sqrt(d))
+        b = std.num.max(b, cx + std.f64.sqrt(d))
+    }
+    let (dy, dx) = (y1 - y0, x1 - x0)
+    let long = std.f64.sqrt(dy * dy + dx * dx)
+    if long > 0.0 {
+        // The band's four corners, and where its edges cross the row.
+        let (ny, nx) = (dx / long * r, 0.0 - dy / long * r)
+        let ys: [f64; 4] = [y0 + ny, y1 + ny, y1 - ny, y0 - ny]
+        let xs: [f64; 4] = [x0 + nx, x1 + nx, x1 - nx, x0 - nx]
+        for i in 0u64..4 {
+            let k = (i + 1) % 4
+            if ys[i] == ys[k] || (ys[i] - y) * (ys[k] - y) > 0.0 { continue }
+            let x = xs[i] + (xs[k] - xs[i]) * (y - ys[i]) / (ys[k] - ys[i])
+            a = std.num.min(a, x)
+            b = std.num.max(b, x)
+        }
+    }
+    if a <= b { .Some((a, b)) } else { .None }
+}
+
+/// The colors of labels: a label's color is entry `(label - 1) % 255 + 1`, and 0 is clear. Hues a
+/// golden angle apart keep neighbors apart.
+pub fn palette() -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0]
+    for i in 0u64..255 {
+        let turn = i.to_f64() * 0.6180339887498949 + 0.05
+        let hue = (turn - std.f64.floor(turn)) * 6.0
+        let light: f64 = [1.0f64, 0.8, 0.92][i % 3]
+        let pale: f64 = [0.15f64, 0.3, 0.0, 0.45][i % 4]
+        for c in [5.0f64, 3.0, 1.0] {
+            // One corner of the color wheel after the other.
+            let k = hue + c
+            let t = k - std.f64.floor(k / 6.0) * 6.0
+            let pure = 1.0 - std.num.clamp(std.num.min(t, 4.0 - t), 0.0, 1.0)
+            out.push(std.f64.round((pure * (1.0 - pale) + pale) * light * 255.0).to_u8())
+        }
+        out.push(255)
+    }
+    move out
+}

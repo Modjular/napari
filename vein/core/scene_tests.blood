@@ -21,8 +21,8 @@ test "every colormap has 256 opaque colors" {
 
 priv fn shared() -> Scene {
     let s = Scene.new("t")
-    let _ = s.add(Layer.image("cells", ["z", "y", "x"], Raster { dtype: .U16, comps: 1, levels: [[9, 100, 200]] }))
-    let _ = s.add(Layer.image("nuclei", ["z", "y", "x"], Raster { dtype: .U16, comps: 1, levels: [[9, 100, 200]] }))
+    let _ = s.add(Layer.image("cells", ["z", "y", "x"], Raster { source: 1, dtype: .U16, comps: 1, levels: [[9, 100, 200]] }))
+    let _ = s.add(Layer.image("nuclei", ["z", "y", "x"], Raster { source: 1, dtype: .U16, comps: 1, levels: [[9, 100, 200]] }))
     move s
 }
 

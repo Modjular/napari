@@ -16,6 +16,18 @@ pub enum Edit {
     /// Moves a layer to place `to` in the list, 0 at the bottom.
     Move { layer: u64, to: u64 },
     Remove { layer: u64 },
+    /// Puts a new layer on top and selects it.
+    Insert { layer: Layer },
+    /// Adds an item to a layer of marks.
+    Draw { layer: u64, form: Form, at: Vec<f64> },
+    Erase { layer: u64, items: Vec<u64> },
+    Shift { layer: u64, items: Vec<u64>, by: Vec<f64> },
+    Choose { layer: u64, items: Vec<u64> },
+    Paint { layer: u64, stroke: Stroke },
+    /// Gives the connected pixels of one label, at `y` and `x` of a slice, another label.
+    Fill { layer: u64, row: u64, col: u64, at: Vec<u64>, y: u64, x: u64, value: u64 },
+    Undo { layer: u64 },
+    Redo { layer: u64 },
 }
 
 @derive(std.Json)
@@ -31,6 +43,14 @@ pub enum Setting {
     Colormap { name: str },
     Tint { rgb: u32 },
     Linear { on: bool },
+    Size { x: f64 },
+    Width { x: f64 },
+    Edge { rgb: u32 },
+    Filled { on: bool },
+    Symbol { name: str },
+    Tail { n: u64 },
+    Label { n: u64 },
+    Kind { kind: Kind },
 }
 
 /// What an edit overwrites: a layer (0 for the scene) and a number for the value.
@@ -50,7 +70,9 @@ pub fn Edit.target(e: Edit) -> Option<Target> {
         .Select { .. } => .Some(Target { layer: 0, what: 6 }),
         .Axis { axis, .. } => .Some(Target { layer: 0, what: 100 + axis }),
         .Set { layer, to } => .Some(Target { layer, what: to.number() }),
-        .Move { .. } | .Remove { .. } => .None,
+        .Choose { layer, .. } => .Some(Target { layer, what: 99 }),
+        .Move { .. } | .Remove { .. } | .Insert { .. } | .Draw { .. } | .Erase { .. } | .Shift { .. } | .Paint { .. } | .Fill { .. }
+        | .Undo { .. } | .Redo { .. } => .None,
     }
 }
 
@@ -66,6 +88,14 @@ priv fn Setting.number(s: Setting) -> u64 {
         .Colormap { .. } => 7,
         .Tint { .. } => 8,
         .Linear { .. } => 9,
+        .Size { .. } => 10,
+        .Width { .. } => 11,
+        .Edge { .. } => 12,
+        .Filled { .. } => 13,
+        .Symbol { .. } => 14,
+        .Tail { .. } => 15,
+        .Label { .. } => 16,
+        .Kind { .. } => 17,
     }
 }
 
@@ -123,7 +153,29 @@ pub fn Scene.apply(mut s: Scene, e: Edit) {
             }
             s.align()
         },
+        .Insert { layer } => { let _ = s.add(layer.clone()) },
+        .Draw { layer, form, at } => s.remark(layer, { mut m => m.add(form, at) }),
+        .Erase { layer, items } => s.remark(layer, { mut m => m.drop(items) }),
+        .Shift { layer, items, by } => s.remark(layer, { mut m => m.shift(items, by) }),
+        // The pixels are not part of the scene; it only counts that they changed.
+        .Paint { layer, .. } | .Fill { layer, .. } | .Undo { layer } | .Redo { layer } => if s.find(layer) is .Some(i) { s.layers[i].version += 1 },
+        .Choose { layer, items } => if s.find(layer) is .Some(i) && s.layers[i].marks is .Some(_) {
+            let m = std.mem.take(mut s.layers[i].marks) ?? return
+            m.chosen = items.clone()
+            s.layers[i].marks = .Some(move m)
+        },
     }
+}
+
+/// Changes the marks of a layer and everything that follows from them.
+priv fn Scene.remark(mut s: Scene, layer: u64, change: |mut Marks| -> ()) {
+    let i = s.find(layer) ?? return
+    let m = std.mem.take(mut s.layers[i].marks) ?? return
+    change(mut m)
+    s.layers[i].marks = .Some(move m)
+    s.layers[i].version += 1
+    s.layers[i].measure()
+    s.align()
 }
 
 /// Changes one setting; a value out of range is moved into it or ignored.
@@ -150,14 +202,28 @@ pub fn Layer.apply(mut l: Layer, to: Setting) {
             l.colormap = "custom"
         },
         .Linear { on } => l.linear = on,
+        .Size { x } => if x.is_finite() { l.style.size = std.num.clamp(x, 0.01, 10000.0) },
+        .Width { x } => if x.is_finite() { l.style.width = std.num.clamp(x, 0.0, 10000.0) },
+        .Edge { rgb } => l.style.edge = rgb & 0xffffff,
+        .Filled { on } => l.style.filled = on,
+        .Symbol { name } => if symbols().contains(name) { l.style.symbol = name.clone() },
+        .Tail { n } => l.style.tail = n,
+        .Label { n } => l.style.label = std.num.min(n, 0xfffffffe),
+        .Kind { kind } => l.become(kind),
     }
 }
 
 /// How a layer can be put on top of the ones below it.
 pub fn blendings() -> Vec<str> { ["translucent", "additive", "minimum", "opaque"] }
 
+/// What points can look like.
+pub fn symbols() -> Vec<str> { ["disc", "square", "cross"] }
+
 /// The 256 colors of a layer.
-pub fn Layer.colors(l: Layer) -> Vec<u8> { if l.colormap == "custom" { ramp(0, l.tint) } else { colormap(l.colormap) } }
+pub fn Layer.colors(l: Layer) -> Vec<u8> {
+    if l.kind == .Labels { return palette() }
+    if l.colormap == "custom" { ramp(0, l.tint) } else { colormap(l.colormap) }
+}
 
 // ── Copies ──────────────────────────────────────────────────────────────────────────────────
 
