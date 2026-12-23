@@ -72,8 +72,7 @@ pub fn Lens.unsee(l: Lens, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
 
 // ── Sketches ────────────────────────────────────────────────────────────────────────────────
 
-/// Bytes per stroke and per corner, as the shaders in `web/static/gpu.js` and the software painter
-/// read them.
+/// Bytes per stroke and per corner, as the server's painter and `web/static/easel.js` read them.
 pub const STROKE: u64 = 44
 pub const CORNER: u64 = 16
 
@@ -178,6 +177,29 @@ pub fn Scene.sketch(s: Scene, l: Layer, at: [u64], c: Canvas) -> Sketch {
         }
     }
     move p.out
+}
+
+/// Adds a stroke of the brush on layer `l` that no picture shows yet. What an eraser uncovers is
+/// not known here.
+pub fn Scene.wet(s: Scene, l: Layer, stroke: Stroke, at: [u64], c: Canvas, mut out: Sketch) {
+    let cut = s.cut(l, at) ?? return
+    if stroke.value == 0 || stroke.row != cut.row || stroke.col != cut.col { return }
+    for i in 0..cut.at.len() { if i != cut.row && i != cut.col && stroke.at[i] != cut.at[i] { return } }
+    let p = s.pen(l, at, c)
+    let i = ((stroke.value - 1) % 255 + 1) * 4
+    let color = (p.colors[i].to_u32() << 16) | (p.colors[i + 1].to_u32() << 8) | p.colors[i + 2].to_u32()
+    let spots: Vec<Spot3> = []
+    for k in 0..stroke.path.len() / 2 {
+        let here = Vec.filled<f64>(l.rank(), 0.0)
+        here[cut.row] = stroke.path[k * 2]
+        here[cut.col] = stroke.path[k * 2 + 1]
+        spots.push(p.spot(l, here))
+    }
+    let half = std.num.max(stroke.radius, 0.5) * p.lens.dense * l.scale[cut.col]
+    for k in 0..std.num.max(spots.len() - 1, 1) {
+        p.stroke(spots[k], spots[std.num.min(k + 1, spots.len() - 1)], half, 0.0, 0, color, (l.opacity * 255.0).to_u32(), 0)
+    }
+    out.strokes.append_move(std.mem.take(mut p.out.strokes))
 }
 
 priv fn symbol(name: str) -> u64 { match name { "square" => 1, "cross" => 2, _ => 0 } }

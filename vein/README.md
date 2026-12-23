@@ -16,19 +16,22 @@ your own computer. The remote machine needs no display, GPU or Python.
 - `vein show` is one native program that owns the *scene*: layers, sliders, camera, colors. Every
   browser follows it, so two people with the same address see the same thing, and a change by one
   shows for both. Commands on the remote machine work on that scene too, see below.
-- The page draws. It fetches 512 pixel tiles, only those on screen and in the resolution on screen,
-  and your browser's GPU turns them into the picture, so panning, contrast and colors stay smooth
-  over a slow connection.
-- In 3D it is the other way round: the server has the whole volume, draws it on its processor and
-  streams pictures, coarse JPEGs while something moves and a sharp PNG once it rests. A volume that
-  does not fit your graphics card, or your connection, does not have to.
-- The page and the server run the same viewer, written in Blood: compiled to WebAssembly in the
-  browser, and natively for `vein look`, which draws the same picture in software.
+- The server draws, on its processor, flat views and volumes alike. It reads only the part of a file
+  that is on screen, in the resolution on screen, and streams pictures: small JPEGs while something
+  changes and an exact PNG once it rests. `vein look` saves that same PNG.
+- The page keeps the wait out of sight. It moves and scales the last picture until the next one
+  arrives, asks ahead for the slices you are about to reach and for a blurred view of the
+  surroundings, and shows strokes of the brush right away. Changes of contrast and colors do wait for
+  the server, for one round trip and the drawing.
+- A picture has a quarter of a second to read files. What is not there by then is filled in from a
+  coarser level, or left black, and follows with the next picture.
+- The page and the server share the code of the scene and the viewer, written in Blood and compiled
+  to WebAssembly for the browser.
 - vein listens on 127.0.0.1 unless told otherwise, and everything but the empty page needs the token
   in the address. The connection is plain HTTP, so keep to an SSH tunnel on networks you do not trust.
 
 The code is in three packages: `core` is the scene, the edits that change it and the viewer; `web` is
-the page; `cli` reads files, serves them and paints for `look`.
+the page; `cli` reads files, draws and serves.
 
 ## Install
 
@@ -105,7 +108,7 @@ Selecting a layer of points, shapes or labels shows its tools: add, select and m
 erase, fill, pick. Painting never touches the files it came from; `save` and `vein save` write a new
 one.
 
-The status bar shows the value under the pointer. `≈` marks a value from a reduced resolution level.
+The status bar shows the value under the pointer, always from the full resolution.
 
 ## What it reads
 

@@ -1,12 +1,12 @@
-// The page around the viewer model. The model, written in Blood, decides what to load, draw and
+// The page around the viewer model. The model, written in Blood, decides what to ask for, show and
 // send; this file runs its frames and hands it the pointer, the keys and the server's edits.
 
 import * as blood from './blood.js'
-import * as gpu from './gpu.js'
-import { $, Refused, bytes, client, follow, notice, post, refused } from './link.js'
+import * as easel from './easel.js'
+import { $, Refused, client, follow, notice, post, refused, trouble } from './link.js'
 import { autoContrast, pick, remove, showPanel, showProbe, solid, toggleSelected, tool, undo, use } from './panel.js'
 
-const canvas = $('view')
+const { canvas } = easel
 let session = ''
 
 // ── Frames ──────────────────────────────────────────────────────────────────────────────────
@@ -33,42 +33,29 @@ const zoom = ([x, y], by) => tell({ Zoom: { x, y, by } })
 function render(now) {
   scheduled = false
   const frame = blood.frame(now)
-  gpu.draw(frame)
-  frame.loads.forEach(load)
-  if (frame.shot) shoot(frame.shot)
-  if (frame.edits.length) send('/api/edit', { client, edits: frame.edits })
-  frame.ranges.forEach((layer) => send(`/api/contrast/${layer}`))
+  easel.draw(frame)
+  frame.shots.forEach(shoot)
+  if (frame.edits.length) send('/api/edit', { client, n: frame.n, edits: frame.edits })
   showProbe(frame.probe)
   document.body.classList.toggle('busy', frame.busy)
   if (frame.changed) showPanel(blood.panel())
   if (frame.again) redraw()
 }
 
-async function load(l) {
-  let ok = false
-  try {
-    gpu.store(l, await bytes(`/api/tile/${l.layer}/${l.level}/${l.ty}/${l.tx}?c=${l.row},${l.col}&i=${l.index}&as=${l.labels ? 'labels' : 'image'}&v=${session}.${l.version}`))
-    ok = true
-  } catch (error) {
-    refused(error)
-  }
-  tell({ Loaded: { id: l.id, ok } })
-}
+/** Why the last picture lacks something. */
+let missing = ''
 
-let newest = 0
-
-/** Has the server draw the 3D view and shows it, unless a later picture was faster. */
 async function shoot(shot) {
   try {
-    const picture = await createImageBitmap(new Blob([await bytes('/api/shot', { method: 'POST', body: JSON.stringify(shot) })]))
-    if (shot.id > newest) {
-      newest = shot.id
-      gpu.hang(picture)
-    }
+    const shows = await easel.shoot({ ...shot, client })
+    if (!shows) return
+    const { fault, ...land } = shows
+    tell({ Land: { id: shot.id, ...land } })
+    if (fault !== missing) trouble((missing = fault))
   } catch (error) {
     refused(error)
+    tell({ Refuse: { id: shot.id } })
   }
-  tell('Shown')
 }
 
 let last = Promise.resolve()
@@ -205,14 +192,13 @@ const failed = (error) => {
 }
 
 /** Takes the server's scene: opens the viewer the first time, later catches up. */
-async function restart(scene, from) {
+async function restart(scene, from, rev) {
   // Another `vein show` answers at this address now, with other images.
   if (session && from !== session) return location.reload()
   session = from
-  if (blood.isOpen()) return tell({ Restart: { scene } })
+  if (blood.isOpen()) return tell({ Restart: { scene, rev } })
   await blood.open(scene)
   new ResizeObserver(fit).observe(canvas)
 }
 
-if (gpu.start()) follow({ restart, receive: (edits, mine) => tell({ Receive: { edits, mine } }) }).catch(failed)
-else notice('This browser has no WebGL2, which vein needs to draw images.')
+follow({ restart, receive: (edits, mine, rev) => tell({ Receive: { edits, mine, rev } }) }).catch(failed)

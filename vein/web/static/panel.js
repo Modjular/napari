@@ -1,8 +1,7 @@
 // The controls around the canvas. They show the shared scene and turn input into edits.
 
 import * as blood from './blood.js'
-import { value } from './gpu.js'
-import { $, bytes, trouble } from './link.js'
+import { $, bytes, refused, trouble } from './link.js'
 import { make, send, tell } from './app.js'
 
 let scene
@@ -30,22 +29,41 @@ export const remove = () => {
 }
 export const undo = (again) => chosen()?.kind === 'Labels' && make({ [again ? 'Redo' : 'Undo']: { layer: scene.selected } })
 /** Takes the label under the pointer for the brush. */
-export const pick = () => under?.length && change({ Label: { n: under[0] } })
+export const pick = async () => {
+  const [n] = await valueOf(under)
+  if (n !== undefined) change({ Label: { n: Number(n) } })
+}
 /** Fits the contrast limits to the slice on screen. */
 export const autoContrast = () => chosen()?.kind === 'Image' && send(`/api/contrast/${scene.selected}?slice=1`)
 
+/** The place under the pointer, and the last answer about one. */
 let under
-export function showProbe(probe) {
-  let text = ''
-  under = null
-  if (probe) {
-    const found = value(probe)
-    text = probe.label
-    under = found
-    if (probe.value) text += `: ${probe.value}`
-    if (found) text += `: ${probe.mean ? '≈ ' : ''}${found.map(short).join(', ')}`
+let answer = {}
+let asking = false
+const placeOf = (probe) => (probe?.at.length ? `/api/value/${probe.layer}?at=${probe.at}&v=${probe.version}` : '')
+
+/** The samples of the pixel at a `Probe`, which only the server knows. */
+async function valueOf(probe) {
+  const place = placeOf(probe)
+  if (!place) return []
+  if (place !== answer.place) answer = { place, value: JSON.parse(new TextDecoder().decode((await bytes(place)).body)) }
+  return answer.value
+}
+
+/** Names the place under the pointer, once its value is known: the two always belong together. */
+export async function showProbe(probe) {
+  under = probe
+  const place = placeOf(probe)
+  if (!place || place === answer.place) {
+    const value = place ? answer.value.join(', ') : probe?.value
+    $('probe').textContent = probe ? probe.label + (value ? `: ${value}` : '') : ''
+  } else if (!asking) {
+    asking = true
+    await valueOf(probe).catch(refused)
+    asking = false
+    // Not again for one the server has no answer to.
+    if (placeOf(under) !== place || answer.place === place) showProbe(under)
   }
-  $('probe').textContent = text
 }
 
 /** Makes an element with properties and children. */
@@ -275,7 +293,7 @@ $('save').onclick = async () => {
   const ending = l.kind === 'Labels' ? '.npy' : l.kind === 'Surface' ? '.obj' : '.csv'
   try {
     const parts = []
-    for (let n = 0; n === 0 || parts[n - 1].byteLength; n++) parts.push(await bytes(`/api/save/${n}?layer=${l.id}`))
+    for (let n = 0; n === 0 || parts[n - 1].byteLength; n++) parts.push((await bytes(`/api/save/${n}?layer=${l.id}`)).body)
     const link = element('a', { href: URL.createObjectURL(new Blob(parts)), download: l.name.replace(/\.\w+$/, '') + ending })
     link.click()
     setTimeout(() => URL.revokeObjectURL(link.href), 60000)

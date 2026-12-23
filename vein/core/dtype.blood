@@ -1,12 +1,10 @@
-/// The pixel types that travel from the server to the GPU.
+/// The pixel types layers have in memory.
 namespace vein.core
 
-/// Edge length of one square tile in pixels. The server cuts tiles and the viewer plans them,
-/// so both sides read this constant.
+/// Edge length of one square tile in pixels, the unit in which images are read.
 pub const TILE: u64 = 512
 
-/// A sample type WebGL2 has a texture format for. Wider or rarer source types are converted to
-/// one of these before they leave the server.
+/// A sample type the painters know. Wider or rarer source types are converted to one of these.
 @derive(Copy, Eq, Show, std.Json)
 pub enum Dtype { U8, I8, U16, I16, U32, I32, F32 }
 

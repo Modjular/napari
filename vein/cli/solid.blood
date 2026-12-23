@@ -9,48 +9,40 @@ priv const BUDGET: u64 = 1 << 28
 
 pub struct Vault { pub volumes: Vec<Volume> }
 
-/// Draws the scene in 3D as RGBA pixels. `coarse` trades sharpness for speed.
-pub fn Session.solid(s: Session, canvas: vein.core.Canvas, camera: vein.core.Camera, coarse: bool) -> image.Image
-    needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad }
+/// Draws a scene in 3D over a black picture. `rough` trades sharpness for speed.
+/// Says why a layer could not be read.
+pub fn Session.solid(s: Session, scene: vein.core.Scene, rough: bool, mut out: image.Image) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
 {
-    for l in s.now().scene.layers { if l.visible && l.raster is .Some(_) && l.kind == .Image { s.fit_contrast(l.id, false)? } }
-    let scene = s.now().scene
-    scene.apply(.Camera { camera: camera.clone() })
-    let shrink: f64 = if coarse { 2.0 } else { 1.0 }
-    let small = vein.core.Canvas {
-        wide: std.num.max(std.f64.round(canvas.wide / shrink), 1.0), high: std.num.max(std.f64.round(canvas.high / shrink), 1.0), ratio: canvas.ratio / shrink,
-    }
-    if !(small.wide <= 8192.0 && small.high <= 8192.0) { fail bad("the window is too large") }
-    let (w, h) = (small.wide.to_u64(), small.high.to_u64())
-    let out = Vec.zeroed_u8(w * h * 4)
-    for i in 0..w * h { out[i * 4 + 3] = 255 }
-    if !scene.solid { return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out } }
-    let lens = scene.lens(small)
-    let wants = scene.wants(coarse)
+    let fault = ""
+    let lens = scene.lens(scene.canvas)
+    let wants = scene.wants(rough)
     // Loading does not hold up other pictures.
     for want in wants { if !s.vault.with({ mut vault => vault.find(want) is .Some(_) }) {
-        let fresh = s.load(want)?
-        s.vault.with({ mut vault => vault.keep(move fresh, wants) })
+        match move try { s.load(want)? } {
+            .Ok(fresh) => s.vault.with({ mut vault => vault.keep(move fresh, wants) }),
+            .Err(e) => if e.message != GONE { fault = e.message.clone() },
+        }
     } }
     // Drawing does: each picture uses every core.
     s.vault.with({ mut vault =>
-            let film = Film.new(w, h)
-            let bottom = true
-            for l in scene.layers {
-                if !l.visible { continue }
-                film.wipe()
-                if l.marks is .Some(_) { film.draw(scene.sketch(l, scene.position(), small), true) } else {
-                    for want in wants { if want.subject.layer == l.id && vault.find(want) is .Some(k) { film.show(vault.volumes[k], scene, l, lens, coarse) } }
-                }
-                film.lay(l.opacity, if bottom && l.blending == "minimum" { "opaque" } else { l.blending }, mut out)
-                bottom = false
+        let film = Film.new(out.w.to_u64(), out.h.to_u64())
+        let bottom = true
+        for l in scene.layers {
+            if !l.visible { continue }
+            film.wipe()
+            if l.marks is .Some(_) { film.draw(scene.sketch(l, scene.position(), scene.canvas), true) } else {
+                for want in wants { if want.subject.layer == l.id && vault.find(want) is .Some(k) { film.show(vault.volumes[k], scene, l, lens, rough) } }
             }
+            film.lay(l.opacity, if bottom && l.blending == "minimum" { "opaque" } else { l.blending }, mut out.pixels)
+            bottom = false
+        }
     })
-    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+    fault
 }
 
 /// Draws a volume as its layer says.
-priv fn Film.show(mut f: Film, v: Volume, scene: vein.core.Scene, l: vein.core.Layer, lens: vein.core.Lens, coarse: bool) needs { std.tasks.Tasks } {
+priv fn Film.show(mut f: Film, v: Volume, scene: vein.core.Scene, l: vein.core.Layer, lens: vein.core.Lens, rough: bool) needs { std.tasks.Tasks } {
     // World units per data pixel; a flat image is one unit thick and lies at depth 0.
     let size: [f64; 3] = [1.0, 1.0, 1.0]
     let origin: [f64; 3] = [0.0, 0.0, 0.0]
@@ -63,7 +55,7 @@ priv fn Film.show(mut f: Film, v: Volume, scene: vein.core.Scene, l: vein.core.L
     for i in 0..v.grids.len() {
         let g = v.grids[i]
         let widest = std.num.max(g.per[0] * size[0], std.num.max(g.per[1] * size[1], g.per[2] * size[2])) * lens.dense
-        if widest <= (if coarse { 1.5 } else { 1.0 }) { pick = i }
+        if widest <= (if rough { 1.5 } else { 1.0 }) { pick = i }
     }
     let g = v.grids[pick]
     let place = Place { size: [1.0, 1.0, 1.0], origin: [0.0, 0.0, 0.0] }
@@ -75,17 +67,17 @@ priv fn Film.show(mut f: Film, v: Volume, scene: vein.core.Scene, l: vein.core.L
     let limits = l.limits ?? l.range
     let search: Search = if v.subject.labels { .Label } else { match l.style.rendering { "iso" => .Skin, "translucent" => .Cloud, _ => .Peak } }
     let dye = Dye.new(search, (limits.lo - v.low) / v.step, (limits.hi - v.low) / v.step, l.gamma, l.colors())
-    f.trace(g, place, lens, dye, if coarse || search != .Skin { 1.0 } else { 0.5 }, !v.subject.labels && !(coarse && search == .Peak))
+    f.trace(g, place, lens, dye, if rough || search != .Skin { 1.0 } else { 0.5 }, !v.subject.labels && !(rough && search == .Peak))
 }
 
 // ── Loading ─────────────────────────────────────────────────────────────────────────────────
 
 /// A volume a picture needs, with at most `room` voxels.
-priv struct Want { subject: Subject, cut: vein.core.Cut, depth: Option<u64>, room: u64, coarse: bool }
+priv struct Want { subject: Subject, cut: vein.core.Cut, depth: Option<u64>, room: u64, rough: bool }
 
 /// The volumes of all visible layers that have one: not color images, nor layers with nothing at
 /// the sliders' position.
-priv fn vein.core.Scene.wants(s: vein.core.Scene, coarse: bool) -> Vec<Want> {
+priv fn vein.core.Scene.wants(s: vein.core.Scene, rough: bool) -> Vec<Want> {
     let out: Vec<Want> = []
     let n = s.axes.len()
     for l in s.layers {
@@ -96,20 +88,20 @@ priv fn vein.core.Scene.wants(s: vein.core.Scene, coarse: bool) -> Vec<Want> {
         if depth is .Some(k) { cut.at[k] = 0 }
         let subject = Subject { layer: l.id, version: l.version, labels: l.kind == .Labels, axes: [cut.row, cut.col], at: cut.at.clone() }
         if depth is .Some(k) { subject.axes.push(k) }
-        out.push(Want { subject, cut, depth, room: DRAFT, coarse })
+        out.push(Want { subject, cut, depth, room: DRAFT, rough })
     }
-    if !coarse {
+    if !rough {
         let room = std.num.min(BUDGET / std.num.max(out.len(), 1), FINE)
         for i in 0..out.len() { out[i].room = room }
     }
     move out
 }
 
-/// The place of a volume that will do. For a coarse picture, any size does.
+/// The place of a volume that will do. For a rough picture, any size does.
 priv fn Vault.find(v: Vault, want: Want) -> Option<u64> {
     for i in 0..v.volumes.len() {
         let x = v.volumes[i]
-        if x.subject == want.subject && (want.coarse || x.whole || x.room >= want.room) { return .Some(i) }
+        if x.subject == want.subject && (want.rough || x.whole || x.room >= want.room) { return .Some(i) }
     }
     .None
 }
@@ -131,7 +123,7 @@ priv fn Vault.keep(mut v: Vault, move fresh: Volume, wants: [Want]) {
 }
 
 /// Reads a volume at the highest resolution that fits.
-priv fn Session.load(s: Session, want: Want) -> Volume needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+priv fn Session.load(s: Session, want: Want) -> Volume needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let Want { subject, cut, depth, room, .. } = want.clone()
     let scene = s.now().scene
     let i = scene.find(subject.layer) ?? fail bad(GONE)
@@ -200,16 +192,16 @@ priv fn Reader.slices(r: Reader, z: u64) -> Vec<u64> {
     move out
 }
 
-priv fn Reader.tile(r: Reader, z: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+priv fn Reader.tile(r: Reader, z: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let at = r.cut.at.clone()
     // The middle of the full resolution slices that slice `z` of this level stands for.
     if r.depth is .Some(k) { at[k] = std.num.min((z * 2 + 1) * r.deep / (r.count * 2), r.deep - 1) }
-    r.s.tile(r.layer, r.labels, vein.core.Cut { row: r.cut.row, col: r.cut.col, at }, r.level, ty, tx)?.bytes
+    r.s.tile(r.layer, r.labels, vein.core.Cut { row: r.cut.row, col: r.cut.col, at }, r.level, ty, tx, .None)?.bytes
 }
 
 /// The value of cell 0 and from one cell to the next: exact for up to 16 bits, else the range of
 /// the volume in 65535 steps.
-priv fn Reader.scale(r: Reader, layers: u64, k: vein.core.Level) -> (f64, f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+priv fn Reader.scale(r: Reader, layers: u64, k: vein.core.Level) -> (f64, f64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     match r.kind {
         .U8 | .U16 => return (0.0, 1.0),
         .I8 => return (-128.0, 1.0),
@@ -233,7 +225,7 @@ priv fn Reader.scale(r: Reader, layers: u64, k: vein.core.Level) -> (f64, f64) n
 }
 
 /// The lowest and highest finite value of slice `z`; the other way around when it has none.
-priv fn Reader.range(r: Reader, z: u64, k: vein.core.Level) -> (f64, f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+priv fn Reader.range(r: Reader, z: u64, k: vein.core.Level) -> (f64, f64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let (lo, hi) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
     for ty in 0..(k.h + vein.core.TILE - 1) / vein.core.TILE { for tx in 0..(k.w + vein.core.TILE - 1) / vein.core.TILE {
         let (a, b) = range_of(r.tile(z, ty, tx)?, r.kind)
@@ -246,7 +238,7 @@ priv fn Reader.range(r: Reader, z: u64, k: vein.core.Level) -> (f64, f64) needs 
 priv fn note(fault: Mutex<Option<Bad>>, e: Bad) { fault.with({ mut f => f = .Some(e.clone()) }) }
 
 /// Writes layer `z` of the volume.
-priv fn Reader.plane(r: Reader, z: u64, k: vein.core.Level, low: f64, step: f64, mut to: [u16]) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+priv fn Reader.plane(r: Reader, z: u64, k: vein.core.Level, low: f64, step: f64, mut to: [u16]) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let slices = r.slices(z)
     let used = slices.len().to_u32()
     let side = vein.core.TILE
@@ -262,7 +254,7 @@ priv fn Reader.plane(r: Reader, z: u64, k: vein.core.Level, low: f64, step: f64,
 }
 
 /// Adds a tile of slice `z` to `sums` as cells.
-priv fn Reader.add(r: Reader, z: u64, ty: u64, tx: u64, low: f64, step: f64, mut sums: Vec<u32>) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+priv fn Reader.add(r: Reader, z: u64, ty: u64, tx: u64, low: f64, step: f64, mut sums: Vec<u32>) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let bytes = r.tile(z, ty, tx)?
     match r.kind {
         .U8 => for i in 0..sums.len() { sums[i] = sums[i] + bytes[i].to_u32() },

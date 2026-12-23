@@ -40,7 +40,8 @@ async function reach(path, options) {
     let answer
     try {
       answer = await fetch(path, { ...options, headers })
-    } catch {
+    } catch (error) {
+      if (options?.signal?.aborted) throw error
       trouble(LOST)
       await pause(wait)
       continue
@@ -56,12 +57,14 @@ async function reach(path, options) {
   }
 }
 
+/** Fetches a file and its headers. */
 export async function bytes(path, options) {
   for (;;) {
     const answer = await reach(path, options)
     try {
-      return await answer.arrayBuffer()
-    } catch {
+      return { body: await answer.arrayBuffer(), headers: answer.headers }
+    } catch (error) {
+      if (options?.signal?.aborted) throw error
       // The connection broke halfway.
     }
   }
@@ -86,21 +89,22 @@ async function* messages(answer) {
 
 /**
  * Follows the shared scene for as long as the page is open. `restart` gets the whole scene, at
- * first and after a lost connection; `receive` gets every batch of edits after it, in order.
+ * first and after a lost connection; `receive` gets every batch of edits after it, in order. Both get
+ * the number of the last batch.
  */
 export async function follow({ restart, receive }) {
   for (;;) {
     // Listening starts before the snapshot is taken, so no edit falls in between.
     const stream = messages(await reach('/api/events'))
     const { session, rev, scene } = await (await reach('/api/scene')).json()
-    restart(scene, session)
+    restart(scene, session, rev)
     let at = rev
     try {
       for await (const batch of stream) {
         if (batch.rev <= at) continue
         if (batch.rev !== at + 1) break
         at = batch.rev
-        receive(batch.edits, batch.client === client)
+        receive(batch.edits, batch.client === client, batch.rev)
       }
     } catch {
       // Dropped; start over.

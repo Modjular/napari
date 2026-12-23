@@ -82,7 +82,7 @@ async function run(seed) {
   ])
   const gesture = () => any([
     () => act({ Resize: { canvas: { wide: 100 + upto(900), high: 100 + upto(700), ratio: any([1, 2, 1.5]) } } }),
-    () => act(any(['Reset', 'Leave', 'Finish', 'Cancel', 'Shown', 'Shown'])),
+    () => act(any(['Reset', 'Leave', 'Finish', 'Cancel'])),
     () => act({ Pan: { dx: far(), dy: far() } }),
     () => act({ Orbit: { dx: far(), dy: far() } }),
     () => act({ Zoom: { ...spot(), by: any([0.5, 2, 1.2, 1e-9, 1e9]) } }),
@@ -91,7 +91,7 @@ async function run(seed) {
     () => act({ Step: { by: any([1, -1, 1000]) } }),
     () => act({ Turn: { by: any([1, -1]) } }),
     () => act({ Play: { axis: upto(3) } }),
-    () => random() < 0.1 && act({ Restart: { scene } }),
+    () => random() < 0.1 && act({ Restart: { scene, rev } }),
     () => act({ New: { kind: any(['Points', 'Shapes', 'Labels']) } }),
     () => act({ Make: { edit: edit() } }),
     () => {
@@ -105,20 +105,32 @@ async function run(seed) {
 
   // What the server would send back, some of it late, with the edits of others in between.
   const mail = []
-  const loads = []
+  const shots = []
+  const here = new Set()
+  let rev = 0
   let now = 0
   const step = () => {
     now += random() * 400
     log.push(`frame ${now}`)
     const frame = JSON.parse(decoder.decode(take(blood.vein_frame(viewer, now))))
-    if (frame.edits.length) mail.push({ Receive: { edits: frame.edits, mine: true } })
-    if (random() < 0.4) mail.push({ Receive: { edits: Array.from({ length: 1 + upto(3) }, edit), mine: false } })
-    loads.push(...frame.loads)
-    while (loads.length && random() < 0.8) act({ Loaded: { id: loads.splice(upto(loads.length), 1)[0].id, ok: random() < 0.9 } })
+    if (frame.edits.length) mail.push({ Receive: { edits: frame.edits, mine: true, rev: ++rev } })
+    if (random() < 0.4) mail.push({ Receive: { edits: Array.from({ length: 1 + upto(3) }, edit), mine: false, rev: ++rev } })
+    // The page can only show pictures it has and was not told to drop.
+    for (const id of here) if (!frame.keep.includes(id)) here.delete(id)
+    for (const { id, ...at } of frame.hung) {
+      if (!here.has(id)) throw new Error(`shows picture ${id}, which is not here`)
+      if (Object.values(at).includes(null)) throw new Error('shows a picture nowhere')
+    }
+    shots.push(...frame.shots)
+    while (shots.length && random() < 0.6) {
+      const { id, n } = shots.splice(upto(shots.length), 1)[0]
+      if (random() < 0.1) act({ Refuse: { id } })
+      else if (frame.keep.includes(id)) here.add(id) && act({ Land: { id, last: n, rev, whole: random() < 0.8 } })
+    }
     while (mail.length && random() < 0.6) act(mail.shift())
     if (frame.changed) take(blood.vein_panel(viewer))
-    for (const l of [0, 1, 2, 3, 4, 5, 6]) for (const read of ['vein_sketch', 'vein_colors']) if (l === 0 || random() < 0.1) take(blood[read](viewer, l))
-    for (const stage of frame.stages) for (const read of ['vein_sheet', 'vein_table']) if (random() < 0.1) take(blood[read](viewer, stage))
+    if (frame.draft) take(blood.vein_draft(viewer))
+    for (const l of [1, 2, 3, 4, 5, 6]) if (random() < 0.1) take(blood.vein_colors(viewer, l))
   }
   try {
     for (let i = 0; i < 300; i++) random() < 0.5 ? step() : gesture()

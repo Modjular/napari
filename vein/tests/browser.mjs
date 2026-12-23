@@ -1,6 +1,7 @@
 // Opens the real binary in headless Chromium and checks what reaches the screen.
 //
 //   node tests/browser.mjs build/vein FOLDER [WORDS]
+//   PART=2/3 node tests/browser.mjs build/vein FOLDER     the second of three parts to run side by side
 //
 // FOLDER holds the images tests/browser_images.py wrote. Runs the tests whose name has WORDS in it.
 // Needs Playwright with Chromium.
@@ -39,9 +40,11 @@ async function serve(...args) {
 
 const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] })
 let failures = 0
+const [part, parts] = (process.env.PART ?? '1/1').split('/').map(Number)
+let turn = 0
 
 async function check(name, args, body, options = {}) {
-  if (!name.includes(only)) return
+  if (!name.includes(only) || turn++ % parts !== part - 1) return
   const server = await serve(...args.map((a) => (a.startsWith('--') || /^-?\d+$/.test(a) ? a : `${folder}/${a}`)))
   const context = await browser.newContext({ viewport: { width: 1064, height: 700 }, ...options })
   const errors = []
@@ -122,14 +125,14 @@ await check('pixels, values and sliders', ['ramp.tif'], async (page) => {
   for (const [x, y] of [[100, 100], [400, 300], [650, 420]]) {
     const { index, value } = await probe(page, x, y)
     assert.equal(index[0], 2)
-    assert.equal(Number(value.replace('≈ ', '')), ramp(index))
+    assert.equal(Number(value), ramp(index))
     near(await color(page, x, y), Array(3).fill((ramp(index) / hi) * 255), 3)
   }
   await page.keyboard.press('ArrowRight')
   await settled(page)
   const next = await probe(page, 400, 300)
   assert.equal(next.index[0], 3)
-  assert.equal(Number(next.value.replace('≈ ', '')), ramp(next.index))
+  assert.equal(Number(next.value), ramp(next.index))
   near(await color(page, 400, 300), Array(3).fill((ramp(next.index) / hi) * 255), 3)
 })
 
@@ -155,23 +158,23 @@ await check('contrast, gamma, colormap and visibility', ['ramp.tif'], async (pag
   await settled(page)
   const { index } = await probe(page, 400, 300)
   await page.keyboard.press('c')
-  await page.waitForTimeout(400)
+  await settled(page)
   assert.equal(await page.inputValue('#low-number'), '2000')
   assert.equal(await page.inputValue('#high-number'), String(2000 + 990 + 74))
   const t = (ramp(index) - 2000) / 1064
   near(await color(page, 400, 300), Array(3).fill(t * 255), 3)
   await set(page, '#gamma', 0.5)
-  await page.waitForTimeout(100)
+  await settled(page)
   near(await color(page, 400, 300), Array(3).fill(Math.sqrt(t) * 255), 3)
   await set(page, '#gamma', 1)
   await set(page, '#colormap', 'green')
-  await page.waitForTimeout(100)
+  await settled(page)
   near(await color(page, 400, 300), [0, t * 255, 0], 3)
   await set(page, '#opacity', 0.5)
-  await page.waitForTimeout(100)
+  await settled(page)
   near(await color(page, 400, 300), [0, t * 127, 0], 3)
   await page.keyboard.press('v')
-  await page.waitForTimeout(100)
+  await settled(page)
   near(await color(page, 400, 300), [0, 0, 0], 0)
 })
 
@@ -505,26 +508,116 @@ await check('a page that lost its connection catches up', ['ramp.tif'], async (p
   assert.equal(await page.textContent('.axis output'), '0 / 4')
 })
 
-await check('a layer removed while its pixels are on the way', ['ramp.tif', 'ramp.tif'], async (page, server) => {
+await check('a layer removed while its picture is on the way', ['ramp.tif', 'rgb.png'], async (page, server) => {
   await settled(page)
   let free
   const removed = new Promise((done) => (free = done))
-  await page.route('**/api/tile/**', async (route) => {
+  await page.route('**/api/shot', async (route) => {
     await removed
     await route.continue()
   })
-  const asked = page.waitForRequest('**/api/tile/**')
+  const asked = page.waitForRequest('**/api/shot')
   await page.reload()
   await asked
   const { origin, searchParams } = new URL(server.url)
   const headers = { Authorization: `Bearer ${searchParams.get('token')}` }
-  const edit = { client: 'somebody else', edits: [{ Remove: { layer: 1 } }] }
-  assert.equal((await fetch(`${origin}/api/edit`, { method: 'POST', headers, body: JSON.stringify(edit) })).status, 204)
-  const refused = page.waitForResponse((answer) => answer.status() === 410)
+  const edit = { client: 'somebody else', n: 1, edits: [{ Remove: { layer: 2 } }] }
+  // The same batch twice counts once.
+  for (const _ of [1, 2]) assert.equal((await fetch(`${origin}/api/edit`, { method: 'POST', headers, body: JSON.stringify(edit) })).status, 204)
   free()
-  await refused
   await settled(page)
   assert.equal(await page.textContent('#trouble'), '')
+  assert.match(await compare(page, server, 'removed'), /1 ramp/)
+})
+
+/** Holds back what the server answers to requests for pictures; returns how to let it through. */
+async function hold(page) {
+  let free
+  const wait = new Promise((done) => (free = done))
+  await page.route('**/api/shot', async (route) => {
+    await wait
+    await route.continue().catch(() => {})
+  })
+  return async () => {
+    free()
+    await page.unroute('**/api/shot')
+  }
+}
+
+await check('the picture moves at once while the next one is on its way', ['large.tif'], async (page, server) => {
+  await settled(page)
+  const box = await page.locator('#view').boundingBox()
+  for (let i = 0; i < 4; i++) await page.mouse.move(box.x + 400, box.y + 300).then(() => page.mouse.wheel(0, -400))
+  await settled(page)
+  // The surroundings load once the picture itself is sharp.
+  await page.waitForTimeout(300)
+  const value = ([y, x]) => (7 * Math.floor(y / 100) + 3 * Math.floor(x / 100)) % 251
+  const right = async (x, y, slack) => {
+    const text = await page.evaluate(([x, y]) => document.querySelector('#view').dispatchEvent(new PointerEvent('pointermove', { clientX: x, clientY: y })), [box.x + x, box.y + y])
+      .then(() => page.waitForTimeout(150)).then(() => page.textContent('#probe'))
+    const at = text.match(/\[(.*)\]/)[1].split(', ').map(Number)
+    near(await color(page, x, y), Array(3).fill(value(at)), slack)
+  }
+  const free = await hold(page)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 620, box.y + 420, { steps: 5 })
+  await page.mouse.up()
+  // Inside the last picture, and at the edge it left open.
+  await right(500, 350, 9)
+  await right(60, 60, 14)
+  await page.mouse.wheel(0, 300)
+  await right(300, 300, 14)
+  assert.ok(await page.evaluate(() => document.body.classList.contains('busy')))
+  await free()
+  await settled(page)
+  await page.mouse.move(5, 5)
+  await compare(page, server, 'moved')
+})
+
+await check('the next slice is there before anybody asks', ['ramp.tif'], async (page) => {
+  await settled(page)
+  await page.waitForTimeout(300)
+  const free = await hold(page)
+  await page.keyboard.press('ArrowRight')
+  await page.waitForTimeout(150)
+  const { index } = await probe(page, 400, 300)
+  assert.equal(index[0], 3)
+  near(await color(page, 400, 300), Array(3).fill((ramp(index) / 5064) * 255), 4)
+  await free()
+  await settled(page)
+})
+
+await check('paint shows before the server has drawn it', ['labels.tif'], async (page, server) => {
+  await settled(page)
+  await page.click('#tools >> text=paint')
+  await set(page, '#label', 9)
+  await set(page, '#size', 40)
+  await settled(page)
+  const free = await hold(page)
+  await drag(page, [[400, 400], [600, 420]])
+  const early = await color(page, 500, 412)
+  await free()
+  await settled(page)
+  near(early, await color(page, 500, 412), 3)
+  assert.ok(early.some((x) => x > 50))
+  await page.mouse.move(5, 5)
+  await compare(page, server, 'dried')
+})
+
+await check('playing shows every slice in turn', ['ramp.tif'], async (page) => {
+  await settled(page)
+  await page.evaluate(() => {
+    window.seen = []
+    const out = document.querySelector('.axis output')
+    new MutationObserver(() => window.seen.push(parseInt(out.textContent))).observe(out, { childList: true, characterData: true, subtree: true })
+  })
+  await page.click('.axis button')
+  await page.waitForTimeout(1500)
+  await page.click('.axis button')
+  const seen = (await page.evaluate(() => window.seen)).filter((x, i, all) => x !== all[i - 1])
+  assert.ok(seen.length >= 10, `only ${seen}`)
+  assert.ok(seen.every((x, i) => i === 0 || x === (seen[i - 1] + 1) % 5), `out of order: ${seen}`)
+  await settled(page)
 })
 
 await check('a crashed viewer starts over where it was', ['ramp.tif'], async (page) => {

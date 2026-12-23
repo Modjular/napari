@@ -1,5 +1,4 @@
-/// Draws a [[vein.core.Sketch]] in software, as the second half of `web/static/gpu.js` does with
-/// shaders. Keep them alike.
+/// Draws a [[vein.core.Sketch]]: lines, symbols and triangles.
 namespace vein
 
 /// Numbers per pixel of a [[Film]]: a color already multiplied by its opacity, the opacity, and how
@@ -93,7 +92,7 @@ priv fn stroke(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64, m
     }
 }
 
-/// Pixels whose middle is inside, as a GPU does it.
+/// Pixels whose middle is inside.
 priv fn triangle(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64, mut part: [f32]) {
     let x: [f64; 3] = [0.0, 0.0, 0.0]
     let y: [f64; 3] = [0.0, 0.0, 0.0]

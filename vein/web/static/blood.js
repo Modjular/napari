@@ -61,13 +61,7 @@ export function act(what) {
 
 export const frame = (now) => takeJson(blood.vein_frame(viewer, now))
 export const panel = () => takeJson(blood.vein_panel(viewer))
-export const sheet = (stage) => takeJson(blood.vein_sheet(viewer, stage))
 export const colormaps = () => takeJson(blood.vein_colormaps(viewer))
-export const table = (stage) => new Uint16Array(take(blood.vein_table(viewer, stage)).buffer)
-/** The strokes and corners of a layer of marks as raw bytes. */
-export function sketch(layer) {
-  const bytes = take(blood.vein_sketch(viewer, layer))
-  const end = 4 + new DataView(bytes.buffer).getUint32(0, true) * 44
-  return { strokes: bytes.subarray(4, end), corners: bytes.subarray(end) }
-}
+/** The strokes of what no picture shows yet, as raw bytes. */
+export const draft = () => take(blood.vein_draft(viewer))
 export const colors = (layer) => take(blood.vein_colors(viewer, layer))

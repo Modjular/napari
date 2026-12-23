@@ -44,9 +44,9 @@ def check(server, call):
         return str(error)
 
 
-def shot(server, coarse=True):
+def shot(server, rough=True):
     camera = {'home': True, 'center': [], 'zoom': 1, 'angles': [20, 30, 10]}
-    server.post('/api/shot', {'id': 1, 'canvas': {'wide': 300, 'high': 200, 'ratio': 1}, 'camera': camera, 'coarse': coarse})
+    server.shot(200, 300, camera, rough)
 
 
 # ── Damaged files ───────────────────────────────────────────────────────────────────────────
@@ -116,7 +116,7 @@ def open_damaged(binary, folder, sources, seed):
                 for ty, tx in {(0, 0), (rows - 1, cols - 1)}:
                     tile = f'/api/tile/{n}/{at}/{ty}/{tx}?c={len(lead) - 2},{len(lead) - 1}&i={",".join(map(str, lead))}'
                     calls.append(lambda tile=tile: server.get(tile))
-        calls += [lambda: server.post('/api/edit', {'client': 'a', 'edits': [{'Solid': {'on': True}}]}), lambda: shot(server), lambda: shot(server, coarse=False)]
+        calls += [lambda: shot(server), lambda: server.post('/api/edit', {'client': 'a', 'edits': [{'Solid': {'on': True}}]}), lambda: shot(server), lambda: shot(server, rough=False)]
         for call in calls:
             if wrong := check(server, call):
                 return kept(wrong)

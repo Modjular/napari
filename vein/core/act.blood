@@ -28,13 +28,12 @@ pub enum Act {
     /// Completes a path or polygon.
     Finish,
     Cancel,
-    /// A tile request ended; `ok` when its pixels are on the GPU.
-    Loaded { id: u64, ok: bool },
-    /// A 3D picture arrived or failed.
-    Shown,
-    /// The server accepted a batch of edits, this viewer's own if `mine`.
-    Receive { edits: Vec<Edit>, mine: bool },
-    Restart { scene: Scene },
+    /// A picture arrived, see [[Reel.land]], or was refused.
+    Land { id: u64, last: u64, rev: u64, whole: bool },
+    Refuse { id: u64 },
+    /// The server accepted batch `rev` of edits, this viewer's own if `mine`.
+    Receive { edits: Vec<Edit>, mine: bool, rev: u64 },
+    Restart { scene: Scene, rev: u64 },
 }
 
 pub fn Viewer.act(mut v: Viewer, move a: Act) {
@@ -58,9 +57,9 @@ pub fn Viewer.act(mut v: Viewer, move a: Act) {
         .Release { x, y } => v.release(x, y),
         .Finish => v.finish(),
         .Cancel => v.cancel(),
-        .Loaded { id, ok } => v.loaded(id, ok),
-        .Shown => v.reel.landed(),
-        .Receive { edits, mine } => v.receive(edits, mine),
-        .Restart { scene } => v.restart(move scene),
+        .Land { id, last, rev, whole } => v.reel.land(id, last, rev, whole),
+        .Refuse { id } => v.reel.refuse(id),
+        .Receive { edits, mine, rev } => v.receive(edits, mine, rev),
+        .Restart { scene, rev } => v.restart(move scene, rev),
     }
 }

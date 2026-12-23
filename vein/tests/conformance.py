@@ -283,6 +283,11 @@ class Server:
         with urllib.request.urlopen(urllib.request.Request(self.base + path, json.dumps(body).encode(), headers), timeout=WAIT) as answer:
             return answer.read()
 
+    def shot(self, high, wide, camera, rough=False):
+        """The picture a window of this size gets, as a file."""
+        view = {'canvas': {'wide': wide, 'high': high, 'ratio': 1}, 'camera': camera, 'at': []}
+        return self.post('/api/shot', {'client': 'test', 'id': 1, 'view': view, 'rough': rough, 'n': 0, 'edits': []})
+
     def plane(self, layer, level, index):
         meta = self.meta['layers'][layer]
         h, w = (meta['levels'][level][k] for k in 'hw')
@@ -557,7 +562,7 @@ def check_volumes(binary, root):
             for angles, zoom in (((0, 0, 0), 0.73), ((25, 40, 15), 0.73), ((-100, 10, 170), 1.3), ((30, -65, 5), 0.4)):
                 def view():
                     camera = {'home': False, 'center': [34.5, 34.5, 44.5], 'zoom': zoom, 'angles': angles}
-                    raw = server.post('/api/shot', {'id': 1, 'canvas': {'wide': size[1], 'high': size[0], 'ratio': 1}, 'camera': camera, 'coarse': False})
+                    raw = server.shot(*size, camera)
                     return np.asarray(Image.open(io.BytesIO(raw)).convert('RGB')).astype(int)
 
                 got = view()
@@ -595,7 +600,7 @@ def check_extremes(binary, root):
     try:
         server.post('/api/edit', {'client': 'a', 'edits': [{'Solid': {'on': True}}, {'Set': {'layer': 1, 'to': {'Limits': {'lo': 0, 'hi': 50000}}}}]})
         camera = {'home': False, 'center': [1e6, 30, 35], 'zoom': 1, 'angles': [0, 0, 0]}
-        raw = server.post('/api/shot', {'id': 1, 'canvas': {'wide': 50, 'high': 40, 'ratio': 1}, 'camera': camera, 'coarse': True})
+        raw = server.shot(40, 50, camera, rough=True)
         assert np.asarray(Image.open(io.BytesIO(raw)).convert('L')).min() > 180, 'a long stack in 3D is dark'
     finally:
         server.close()
@@ -608,6 +613,9 @@ def check_extremes(binary, root):
             assert 'too large for an overview' in str(error), error
         else:
             raise AssertionError('made an overview of 60 trillion pixels')
+        server.shot(200, 300, {'home': True, 'center': [], 'zoom': 1, 'angles': [0, 0, 0]})
+        peak = int(re.search(r'VmHWM:\s+(\d+)', Path(f'/proc/{server.process.pid}/status').read_text())[1]) // 1024
+        assert peak < 500, f'a picture of it took {peak} MB'
     finally:
         server.close()
 

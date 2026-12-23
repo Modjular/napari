@@ -35,22 +35,24 @@ pub fn Dice.edit(mut d: Dice) -> Edit {
     }
 }
 
-/// A window, and the batches of edits on their way to it: whether it made them, and what.
-priv struct Desk { v: Viewer, mail: Vec<(bool, Vec<Edit>)>, outbox: Vec<Edit>, shot: Option<(str, Camera)> }
+/// A picture the server drew: which one, when, and what it showed.
+priv struct Sent { id: u64, last: u64, rev: u64, looks: str, camera: Camera }
 
-/// One frame. A 3D picture shows the server's layers when they are drawn, with the camera of the
-/// window.
-priv fn Desk.step(mut k: Desk, now: f64, server: Scene) {
-    let f = k.v.frame(now)
-    if f.edits.len() > 0 { k.outbox = f.edits.clone() }
-    for l in f.loads { k.v.loaded(l.id, true) }
-    if f.shot is .Some(s) {
-        k.shot = .Some((looks(server), s.camera.clone()))
-        k.v.act(.Shown)
-    }
+/// A window, the batches of edits on their way to it with whether it made them, what it sent, and the
+/// pictures that arrived.
+priv struct Desk { v: Viewer, mail: Vec<(bool, Vec<Edit>, u64)>, outbox: Vec<(u64, Vec<Edit>)>, shots: Vec<Shot>, wall: Vec<Sent>, last: u64 }
+
+/// The server draws one of the pictures a window asked for.
+priv fn Desk.draw(mut k: Desk, server: Scene, rev: u64) {
+    let s = k.shots.remove(0) ?? return
+    let view = server.clone()
+    view.apply(.Camera { camera: s.view.camera.clone() })
+    if s.view.at.len() == view.axes.len() { for i in 0..s.view.at.len() { view.axes[i].at = s.view.at[i] } }
+    k.wall.push(Sent { id: s.id, last: k.last, rev, looks: looks(view), camera: view.camera.clone() })
+    k.v.reel.land(s.id, k.last, rev, true)
 }
 
-/// What a 3D picture is made of besides the camera.
+/// What a picture is made of besides the camera.
 priv fn looks(s: Scene) -> str {
     let t = s.clone()
     t.camera = Camera { home: true, center: [], zoom: 1.0, angles: [] }
@@ -59,38 +61,47 @@ priv fn looks(s: Scene) -> str {
     std.json.encode(t)
 }
 
-test "windows and server end up with the same scene, whoever was first" {
+test "windows and server end up with the same scene and picture, whoever was first" {
     for game in 0u64..150 {
         let d = Dice { at: game }
         let server = stack([square(400, [5], true), square(300, [7], true), square(200, [], true)])
         let desks: Vec<Desk> = []
-        for _ in 0u64..2 { desks.push(Desk { v: Viewer.new(server.clone()), mail: [], outbox: [], shot: .None }) }
+        for _ in 0u64..2 { desks.push(Desk { v: Viewer.new(server.clone()), mail: [], outbox: [], shots: [], wall: [], last: 0 }) }
         let now: f64 = 0.0
-        for turn in 0u64..60 {
+        let rev: u64 = 0
+        for turn in 0u64..90 {
             now += 40.0
             // In the end everything arrives.
             let calm = turn >= 40
             for i in 0u64..2 {
                 if !calm && d.roll(3) == 0 { desks[i].v.make(d.edit()) }
-                if d.roll(2) == 0 || calm { desks[i].step(now, server) }
-                if desks[i].outbox.len() > 0 && (calm || d.roll(3) == 0) {
-                    let edits = std.mem.take(mut desks[i].outbox)
-                    for e in edits { server.apply(e) }
-                    desks[1 - i].mail.push((false, edits.clone()))
-                    desks[i].mail.push((true, move edits))
+                if d.roll(2) == 0 || calm {
+                    let f = desks[i].v.frame(now)
+                    if f.edits.len() > 0 { desks[i].outbox.push((f.n, f.edits.clone())) }
+                    for s in f.shots { desks[i].shots.push(s.clone()) }
                 }
+                // A batch arrives by itself or with a picture that brings it along, and counts once.
+                if desks[i].outbox.len() > 0 && (calm || d.roll(3) == 0 || (desks[i].shots.len() > 0 && desks[i].shots[0].edits.len() > 0)) {
+                    let (n, edits) = desks[i].outbox.remove(0) ?? break
+                    for e in edits { server.apply(e) }
+                    rev += 1
+                    desks[i].last = n
+                    desks[1 - i].mail.push((false, edits.clone(), rev))
+                    desks[i].mail.push((true, move edits, rev))
+                }
+                if calm || d.roll(3) == 0 { desks[i].draw(server, rev) }
                 while desks[i].mail.len() > 0 && (calm || d.roll(3) == 0) {
-                    let (mine, edits) = desks[i].mail.remove(0) ?? break
-                    desks[i].v.receive(edits, mine)
+                    let (mine, edits, at) = desks[i].mail.remove(0) ?? break
+                    desks[i].v.receive(edits, mine, at)
                 }
             }
         }
-        for k in desks {
-            assert std.json.encode(k.v.replica.scene) == std.json.encode(server)
-            if !server.solid { continue }
-            let (drawn, camera) = k.shot.clone() ?? fail std.NotFound {}
-            assert drawn == looks(server)
-            assert camera.same(server.camera)
+        for i in 0u64..2 {
+            assert std.json.encode(desks[i].v.replica.scene) == std.json.encode(server)
+            let f = desks[i].v.frame(now + 10000.0)
+            assert !f.busy
+            let top = f.hung[f.hung.len() - 1].id
+            for s in desks[i].wall { if s.id == top { assert s.looks == looks(server) && s.camera.same(server.camera) } }
         }
     }
 }

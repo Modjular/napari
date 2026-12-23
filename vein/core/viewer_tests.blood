@@ -33,27 +33,26 @@ priv fn open(layers: Vec<Layer>) -> Viewer {
 
 priv fn at(v: Viewer, x: f64, y: f64) -> (f64, f64) { v.replica.scene.eye(v.canvas).world(v.canvas, x, y) }
 
-/// The first image drawn.
-priv fn tiles(f: Frame) -> Draw fails { std.NotFound } {
-    for s in f.draws { if s is .Tiles { draw } { return draw.clone() } }
-    fail std.NotFound {}
-}
-
-/// Answers every request until the viewer rests; returns how many tiles it asked for.
-priv fn settle(mut v: Viewer, mut now: f64) -> u64 {
-    let count: u64 = 0
+/// Everything the server confirms and draws arrives, complete, until the viewer rests. Returns the
+/// pictures it asked for.
+priv fn settle(mut v: Viewer, mut now: f64) -> Vec<Shot> {
+    let all: Vec<Shot> = []
     for _ in 0u64..1000 {
         now += 16.0
         let f = v.frame(now)
-        assert f.loads.len() <= FLIGHTS
-        if f.loads.len() == 0 && !f.busy { return count }
-        for l in f.loads {
-            count += 1
-            v.loaded(l.id, true)
-        }
+        echo(mut v, f)
+        if f.shots.len() == 0 && !f.busy { return move all }
+        land(mut v, f)
+        for s in f.shots { all.push(s.clone()) }
     }
-    count
+    move all
 }
+
+/// The server takes a frame's edits as its next batch.
+priv fn echo(mut v: Viewer, f: Frame) { if f.edits.len() > 0 { v.receive(f.edits, true, v.replica.rev + 1) } }
+
+/// The pictures a frame asked for arrive.
+priv fn land(mut v: Viewer, f: Frame) { for s in f.shots { v.reel.land(s.id, s.n, v.replica.rev, true) } }
 
 priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-6 }
 
@@ -83,90 +82,6 @@ test "panning moves the image with the pointer" {
     assert near(before.1, after.1)
 }
 
-test "the drawn level follows the zoom" {
-    let v = open([square(4096, [], true)])
-    // Fitted, 4096 pixels cover 950, so a quarter of the resolution is closest.
-    assert tiles(v.frame(1.0))?.level == 2
-    v.zoom_at(500.0, 500.0, 100.0)
-    assert tiles(v.frame(2.0))?.level == 0
-}
-
-test "a small image is drawn from its full resolution" {
-    let v = open([square(800, [], false)])
-    assert tiles(v.frame(1.0))?.level == 0
-}
-
-test "only visible tiles are requested, and all of them" {
-    let v = open([square(8192, [], false)])
-    v.zoom_at(500.0, 500.0, 8192.0 / 950.0)
-    let now: f64 = 0.0
-    // One screen pixel per data pixel: 1000 pixels in the middle touch 2 or 3 tiles a side.
-    let asked = settle(mut v, mut now)
-    assert asked >= 4 && asked <= 9
-    let f = v.frame(now + 16.0)
-    assert f.draws.len() == 1
-    assert tiles(f)?.level == 0
-    assert !f.busy
-}
-
-test "a stored overview is requested before the rest" {
-    let v = open([square(8192, [], true)])
-    v.zoom_at(500.0, 500.0, 8.0)
-    let f = v.frame(1.0)
-    assert f.loads[0].level == 4
-}
-
-test "stacks open in the middle and the next slice loads ahead" {
-    let v = open([square(400, [9], true)])
-    assert v.replica.scene.axes[0].at == 4
-    let now: f64 = 0.0
-    // The slice itself and two more in the direction of travel.
-    assert settle(mut v, mut now) == 3
-    v.step(1)
-    // Already there, so nothing is missing and only the slice after next is new.
-    let f = v.frame(now + 16.0)
-    assert !f.busy
-    assert v.shown[0] == 5
-    assert f.loads.len() == 1
-    assert f.loads[0].index == [7, 0, 0]
-}
-
-test "the old slice stays until the new one has arrived" {
-    let v = open([square(400, [100], true)])
-    let now: f64 = 0.0
-    let _ = settle(mut v, mut now)
-    v.slide(0, 80.0)
-    let f = v.frame(now + 10.0)
-    assert f.busy
-    assert v.shown[0] == 49
-    v.slide(0, 90.0)
-    // The slice on its way is finished first, so scrubbing never starves the screen.
-    v.loaded(f.loads[0].id, true)
-    let g = v.frame(now + 20.0)
-    assert v.shown[0] == 80
-    assert g.loads[0].index == [90, 0, 0]
-}
-
-test "a slow slice is shown while it loads" {
-    let v = open([square(400, [100], true)])
-    let now: f64 = 0.0
-    let _ = settle(mut v, mut now)
-    v.slide(0, 80.0)
-    let _ = v.frame(now + 10.0)
-    let _ = v.frame(now + 1000.0)
-    assert v.shown[0] == 80
-}
-
-test "a refused tile is not asked for again" {
-    let v = open([square(400, [], true)])
-    let f = v.frame(1.0)
-    assert f.loads.len() == 1
-    v.loaded(f.loads[0].id, false)
-    let g = v.frame(2.0)
-    assert g.loads.len() == 0
-    assert !g.busy
-}
-
 test "layers with fewer axes line up from the last axis and vanish past their end" {
     let v = open([square(400, [3, 10], true), square(400, [4], true)])
     let s = v.replica.scene
@@ -179,21 +94,6 @@ test "layers with fewer axes line up from the last axis and vanish past their en
     assert other.at == [2, 4, 0, 0]
 }
 
-test "layers wait for their contrast limits" {
-    let m = square(400, [], true)
-    m.limits = .None
-    let v = open([m])
-    let f = v.frame(1.0)
-    assert f.ranges == [1]
-    assert f.draws.len() == 0
-    assert v.frame(1.5).ranges.len() == 0
-    v.receive([.Set { layer: 1, to: .Limits { lo: 10.0, hi: 90.0 } }], false)
-    let g = v.frame(2.0)
-    assert g.ranges.len() == 0
-    assert g.draws.len() == 1
-    assert near(tiles(g)?.hi, 90.0)
-}
-
 test "contrast limits never cross and stretch the slider" {
     let l = square(400, [], true)
     l.apply(.Limits { lo: 300.0, hi: 20.0 })
@@ -203,52 +103,13 @@ test "contrast limits never cross and stretch the slider" {
     assert l.range == Window { lo: 0.0, hi: 300.0 }
 }
 
-test "many layers never plan more tiles than their textures hold" {
-    let many: Vec<Layer> = []
-    for _ in 0u64..40 {
-        let m = square(16384, [], true)
-        m.raster = .Some(Raster { source: 1, dtype: .F32, comps: 1, levels: [[16384, 16384]] })
-        many.push(move m)
-    }
-    let v = open(many)
-    v.resize(Canvas { wide: 3840.0, high: 2160.0, ratio: 1.0 })
-    // A plan that does not fit would evict its own tiles and stay busy.
-    let now: f64 = 0.0
-    let _ = settle(mut v, mut now)
-    assert !v.frame(now + 16.0).busy
-}
-
-test "the probe names the pixel and finds its tile" {
-    let v = open([square(1024, [5], true)])
-    v.zoom_at(500.0, 500.0, 1.0 / (0.95 * 1000.0 / 1024.0))
-    let now: f64 = 0.0
-    let _ = settle(mut v, mut now)
-    // At 100% the window shows pixels 12 to 1012.
-    v.point(.Some((600.5, 10.5)))
-    let .Some(p) = v.frame(now + 16.0).probe else { fail std.NotFound {} }
-    assert p.label == "x [2, 22, 612]"
-    assert p.slot is .Some(_)
-    assert p.y == 22 && p.x == 100 && p.w == 512
-    assert !p.mean
-}
-
-test "a side view asks for the axes it shows and starts fitted" {
-    let l = Layer.image("x", ["z", "y", "x"], Raster { source: 1, dtype: .U8, comps: 1, levels: [[60, 700, 900]] })
-    let v = open([l])
-    v.make(.Order { order: [1, 0, 2] })
-    let f = v.frame(1.0)
-    assert f.loads[0].row == 0 && f.loads[0].col == 2
-    assert f.loads[0].index == [0, 349, 0]
-    assert near(v.replica.scene.eye(v.canvas).x, 449.5)
-}
-
 test "two windows settle on one canvas size" {
     let v = open([square(400, [], true)])
     let first = v.frame(1.0).edits
     assert first.len() == 1
-    v.receive(first, true)
+    v.receive(first, true, 1)
     // Somebody else resizes; this window must not argue.
-    v.receive([.Canvas { canvas: Canvas { wide: 50.0, high: 50.0, ratio: 2.0 } }], false)
+    v.receive([.Canvas { canvas: Canvas { wide: 50.0, high: 50.0, ratio: 2.0 } }], false, 2)
     assert v.frame(2.0).edits.len() == 0
     // Nor may it when its controls grow because of what happened there.
     v.resize(Canvas { wide: 1000.0, high: 970.0, ratio: 1.0 })
@@ -282,63 +143,38 @@ test "a stroke covers what is near its line" {
     }
 }
 
-test "paint lands on loaded tiles, on late ones, and undo reloads" {
-    let raster = Raster { source: 1, dtype: .U32, comps: 1, levels: [[900, 900]] }
-    let v = open([Layer.labels("l", ["y", "x"], raster)])
-    let f = v.frame(1.0)
-    v.receive(f.edits, true)
-    assert f.loads.len() == 4
-    assert tiles(f)?.labels
-    v.loaded(f.loads[0].id, true)
-    v.use_tool(.Paint)
-    let (x, y): (f64, f64) = (565.0, 565.0)
-    v.press(x, y, false)
-    v.release(x + 20.0, y)
-    let g = v.frame(2.0)
-    let sent: u64 = 0
-    for e in g.edits { if e is .Paint { .. } { sent += 1 } }
-    assert sent == 2
-    let hit = g.blots.len()
-    assert hit > 0
-    // The others arrive after the stroke and get all of it.
-    for k in 1u64..4 { v.loaded(f.loads[k].id, true) }
-    assert v.frame(3.0).blots.len() > hit
-    assert !v.frame(4.0).busy
-    v.receive([.Undo { layer: 1 }], false)
-    let h = v.frame(5.0)
-    assert h.busy && h.loads.len() == 4 && h.loads[0].version > f.loads[0].version
-}
+/// The marks of the layer at place `i` as the screen shows them.
+priv fn seen(v: Viewer, i: u64) -> Sketch { v.replica.scene.sketch(v.replica.scene.layers[i], v.shown, v.canvas) }
 
 test "tools draw, select, move and remove" {
     let v = open([square(400, [5], true)])
     v.act(.New { kind: .Points })
-    let echo = v.frame(1.0).edits
-    v.receive(echo, true)
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
     assert v.tool == .Add
     v.press(500.0, 500.0, false)
     v.press(700.0, 500.0, false)
-    v.receive(v.frame(2.0).edits, true)
+    let _ = settle(mut v, mut now)
     let i = v.replica.scene.find(2) ?? 9
     let m = v.replica.scene.layers[i].marks.clone() ?? fail std.NotFound {}
     assert m.count() == 2
     assert m.at[0] == 2.0 && near(m.at[1], 199.5)
     assert v.replica.scene.layers[i].about == "2 points in 3D"
-    let drawn = v.sketch(2)
+    let drawn = seen(v, i)
     assert drawn.strokes.len() == 2 * STROKE
     v.use_tool(.Select)
     v.press(700.0, 500.0, false)
     v.release(700.0, 600.0)
-    v.receive(v.frame(3.0).edits, true)
+    let _ = settle(mut v, mut now)
     let n = v.replica.scene.layers[i].marks.clone() ?? fail std.NotFound {}
     assert n.chosen == [2]
     assert n.at[4] > m.at[4] + 30.0 && n.at[5] == m.at[5] && n.at[1] == m.at[1]
     // Another slice shows neither.
     v.slide(0, 0.0)
-    v.receive(v.frame(4000.0).edits, true)
-    let _ = v.frame(9000.0)
-    assert v.sketch(2).strokes.len() == 0
+    let _ = settle(mut v, mut now)
+    assert seen(v, i).strokes.len() == 0
     v.make(.Erase { layer: 2, items: [1] })
-    v.receive(v.frame(9001.0).edits, true)
+    let _ = settle(mut v, mut now)
     let k = v.replica.scene.layers[i].marks.clone() ?? fail std.NotFound {}
     assert k.ids == [2] && k.at.len() == 3
 }
@@ -346,30 +182,19 @@ test "tools draw, select, move and remove" {
 test "a drawing stays on the layer it was started on" {
     let v = open([square(400, [5], true)])
     v.act(.New { kind: .Shapes })
-    v.receive(v.frame(1.0).edits, true)
+    echo(mut v, v.frame(1.0))
     v.press(500.0, 500.0, false)
     v.press(700.0, 500.0, false)
     assert v.drafting()
     // Somebody else goes on with a layer of fewer axes.
     let flat = Layer.marks("Flat", .Shapes, Marks.new(2))
     flat.names = ["y", "x"]
-    v.receive([.Insert { layer: flat }], false)
+    v.receive([.Insert { layer: flat }], false, 9)
     assert !v.drafting()
-    assert v.sketch(0).strokes.len() == 0
+    assert v.draft().strokes.len() == 0
     v.drag(600.0, 600.0)
     v.finish()
     for l in v.replica.scene.layers { if l.marks is .Some(m) { assert m.count() == 0 } }
-}
-
-test "a layer without end is planned like any other" {
-    let v = open([square(400, [5], true)])
-    let raster = Raster { source: 0, dtype: .U32, comps: 1, levels: [[1000000001, 1000000001, 1000000001]] }
-    v.make(.Insert { layer: Layer.labels("Labels", ["t", "y", "x"], raster) })
-    v.receive(v.frame(1.0).edits, true)
-    assert v.frame(2.0).stages.len() == 2
-    // It has no image to go back to.
-    v.make(.Set { layer: 2, to: .Kind { kind: .Image } })
-    assert v.replica.scene.layers[1].kind == .Labels
 }
 
 test "polygons are filled exactly, dents included" {
@@ -399,24 +224,237 @@ test "camera angles survive becoming a rotation" {
     for i in 0u64..9 { assert std.f64.abs(one[i] - two[i]) < 1.0e-3 }
 }
 
-test "pictures are coarse while something moves and sharp once it rests" {
-    let r = Reel.new()
-    let canvas = Canvas { wide: 100.0, high: 100.0, ratio: 1.0 }
-    let camera = Camera { home: true, center: [], zoom: 1.0, angles: [0.0, 0.0, 0.0] }
-    assert (r.next_shot(0.0, canvas, camera) ?? return assert false).coarse
-    assert r.next_shot(500.0, canvas, camera) is .None
-    r.expose()
-    assert (r.next_shot(510.0, canvas, camera) ?? return assert false).coarse
-    r.expose()
+// ── Pictures ────────────────────────────────────────────────────────────────────────────────
+
+test "pictures are rough while something moves and sharp once it rests" {
+    let v = open([square(400, [], true)])
+    let f = v.frame(1000.0)
+    echo(mut v, f)
+    assert f.shots.len() == 1 && f.shots[0].rough && f.busy
+    assert f.hung.len() == 0
+    v.pan(5.0, 0.0)
+    let g = v.frame(1010.0)
+    assert g.shots[0].rough
     // Two are under way already.
-    assert r.next_shot(520.0, canvas, camera) is .None
-    r.landed()
-    assert (r.next_shot(530.0, canvas, camera) ?? return assert false).coarse
-    r.landed()
-    r.landed()
-    assert r.next_shot(600.0, canvas, camera) is .None
-    let last = r.next_shot(700.0, canvas, camera) ?? return assert false
-    assert !last.coarse && last.id == 4
-    r.landed()
-    assert !r.busy()
+    v.pan(5.0, 0.0)
+    assert v.frame(1020.0).shots.len() == 0
+    land(mut v, f)
+    let h = v.frame(1030.0)
+    assert h.shots[0].rough
+    // The one that is here moves along with the image.
+    assert h.hung.len() == 1 && near(h.hung[0].x, 10.0) && near(h.hung[0].y, 0.0) && near(h.hung[0].wide, 1000.0)
+    // A picture overtaken by a later one stays off the screen.
+    land(mut v, h)
+    assert near(v.frame(1040.0).hung[0].x, 0.0)
+    land(mut v, g)
+    assert v.frame(1050.0).hung[0].id == h.shots[0].id
+    let last = v.frame(1160.0)
+    assert last.shots.len() == 1 && !last.shots[0].rough && last.busy
+    land(mut v, last)
+    let rest = v.frame(1170.0)
+    assert !rest.busy && rest.hung[0].id == last.shots[0].id
+}
+
+test "a sharp picture nobody needs any more is given up" {
+    let v = open([square(400, [], true)])
+    let now: f64 = 0.0
+    let first = v.frame(now)
+    echo(mut v, first)
+    land(mut v, first)
+    let sharp = v.frame(200.0).shots[0].clone()
+    assert !sharp.rough
+    v.zoom_at(10.0, 10.0, 2.0)
+    let f = v.frame(210.0)
+    assert !f.keep.contains(sharp.id) && f.shots[0].rough
+    // The page may be told about it later all the same.
+    v.reel.land(sharp.id, 0, 0, true)
+    assert v.frame(220.0).hung[0].id == first.shots[0].id
+}
+
+test "zooming magnifies the picture and keeps the point under the cursor in place" {
+    let v = open([square(4096, [], true)])
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    v.zoom_at(300.0, 720.0, 2.0)
+    let h = v.frame(now + 1.0).hung[0]
+    assert near(h.wide, 2000.0)
+    assert near(h.x + 300.0 * 2.0, 300.0) && near(h.y + 720.0 * 2.0, 720.0)
+}
+
+test "a wide picture covers the edges while the window moves" {
+    let v = open([square(4096, [], true)])
+    let now: f64 = 0.0
+    // The first view shows everything there is.
+    for s in settle(mut v, mut now) { assert s.view.camera.home }
+    v.zoom_at(500.0, 500.0, 20.0)
+    let zoomed = settle(mut v, mut now)
+    let wide = zoomed[zoomed.len() - 1].clone()
+    assert wide.rough && near(wide.view.camera.zoom * 3.0, zoomed[0].view.camera.zoom)
+    v.pan(300.0, 0.0)
+    let f = v.frame(now + 1.0)
+    assert f.hung.len() > 1
+    let (below, top) = (f.hung[f.hung.len() - 2], f.hung[f.hung.len() - 1])
+    assert near(top.x, 300.0) && below.id == wide.id && near(below.x, -700.0) && near(below.wide, 3000.0)
+}
+
+test "neighbors are asked for ahead, so the next slice is there at once" {
+    let v = open([square(400, [9], true)])
+    let now: f64 = 0.0
+    let asked = settle(mut v, mut now)
+    // The slice itself, rough and sharp, and two more in the direction of travel.
+    assert asked.len() == 4
+    assert asked[2].view.at == [5, 199, 199] && asked[3].view.at == [6, 199, 199]
+    v.step(1)
+    let f = v.frame(now + 1.0)
+    assert v.shown[0] == 5
+    assert f.hung[0].id == asked[2].id
+    // Only the slice after next is new, once this one is sharp.
+    assert f.shots.len() == 0
+    let more = settle(mut v, mut now)
+    assert more.len() == 2 && !more[0].rough && more[1].view.at[0] == 7
+}
+
+test "the last slice stays until the new one has arrived" {
+    let v = open([square(400, [100], true)])
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    v.slide(0, 80.0)
+    let f = v.frame(now + 1.0)
+    echo(mut v, f)
+    assert f.busy && f.hung.len() == 1 && v.shown[0] == 49
+    v.slide(0, 90.0)
+    // Scrubbing shows what comes in meanwhile.
+    land(mut v, f)
+    let g = v.frame(now + 2.0)
+    assert v.shown[0] == 80 && g.shots[0].view.at[0] == 90
+}
+
+test "playing asks ahead and keeps what it has seen" {
+    let v = open([square(400, [6], true)])
+    let now: f64 = 1000.0
+    let _ = settle(mut v, mut now)
+    v.play(0)
+    let seen: Vec<u64> = []
+    let asked: u64 = 0
+    for _ in 0u64..60 {
+        now += 25.0
+        let f = v.frame(now)
+        echo(mut v, f)
+        if seen.len() == 0 || seen[seen.len() - 1] != v.shown[0] { seen.push(v.shown[0]) }
+        asked += f.shots.len()
+        for s in f.shots { assert s.rough }
+        land(mut v, f)
+    }
+    // Around once, and then again without asking for anything.
+    assert seen == [3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]
+    assert asked == 3
+}
+
+test "a picture counts for a change once it shows it" {
+    let v = open([square(400, [], true)])
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    v.make(.Set { layer: 1, to: .Gamma { x: 0.5 } })
+    let f = v.frame(now + 1.0)
+    // The request brings the edit along.
+    assert f.shots.len() == 1 && f.shots[0].n == f.n && f.shots[0].edits.len() == f.edits.len() && f.edits.len() == 1
+    // Another change waits for the first batch, and no picture is asked for that could not show it.
+    v.make(.Set { layer: 1, to: .Gamma { x: 0.7 } })
+    let g = v.frame(now + 2.0)
+    assert g.edits.len() == 0 && g.shots.len() == 0
+    land(mut v, f)
+    assert v.frame(now + 3.0).hung[0].id == f.shots[0].id
+    echo(mut v, f)
+    let h = v.frame(now + 4.0)
+    assert h.edits.len() == 1 && h.shots.len() == 1 && h.n == f.n + 1
+    // Its own confirmation changes nothing, somebody else's edit does.
+    echo(mut v, h)
+    land(mut v, h)
+    assert v.frame(now + 5.0).shots.len() == 0
+    v.receive([.Set { layer: 1, to: .Gamma { x: 0.9 } }], false, v.replica.rev + 1)
+    let k = v.frame(now + 6.0)
+    assert k.shots.len() == 1
+    land(mut v, k)
+    // Names, sliders' focus and pointers do not show.
+    let _ = settle(mut v, mut now)
+    v.receive([.Set { layer: 1, to: .Name { text: "n" } }, .Pointer { at: [1.0, 1.0] }], false, v.replica.rev + 1)
+    let last = v.frame(now + 7.0)
+    assert last.shots.len() == 0 && !last.busy
+}
+
+test "a picture with something missing is asked for again" {
+    let v = open([square(400, [], true)])
+    let f = v.frame(1.0)
+    echo(mut v, f)
+    v.reel.land(f.shots[0].id, f.n, 1, false)
+    let g = v.frame(2.0)
+    assert g.hung.len() == 1 && g.shots.len() == 1 && g.busy
+    // One the server refuses is not, until something changes.
+    v.reel.refuse(g.shots[0].id)
+    assert v.frame(3.0).shots.len() == 0
+    let h = v.frame(200.0)
+    assert h.shots.len() == 1 && !h.shots[0].rough
+    v.reel.refuse(h.shots[0].id)
+    let k = v.frame(400.0)
+    assert k.shots.len() == 0 && !k.busy
+    v.pan(1.0, 1.0)
+    assert v.frame(410.0).shots.len() == 1
+}
+
+test "paint shows at once and until a picture has it" {
+    let raster = Raster { source: 1, dtype: .U32, comps: 1, levels: [[900, 900]] }
+    let v = open([Layer.labels("l", ["y", "x"], raster)])
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    v.use_tool(.Paint)
+    v.press(565.0, 565.0, false)
+    v.release(585.0, 565.0)
+    let f = v.frame(now + 1.0)
+    let sent: u64 = 0
+    for e in f.edits { if e is .Paint { .. } { sent += 1 } }
+    assert sent == 2 && f.draft
+    assert v.draft().strokes.len() == 2 * STROKE
+    echo(mut v, f)
+    assert v.frame(now + 2.0).draft
+    land(mut v, f)
+    assert !v.frame(now + 3.0).draft
+}
+
+test "the probe names the pixel" {
+    let v = open([square(1024, [5], true)])
+    v.zoom_at(500.0, 500.0, 1.0 / (0.95 * 1000.0 / 1024.0))
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    // At 100% the window shows pixels 12 to 1012.
+    v.point(.Some((600.5, 10.5)))
+    let p = v.probe() ?? fail std.NotFound {}
+    assert p.label == "x [2, 22, 612]"
+    assert p.at == [2, 22, 612] && p.layer == 1
+    v.reset()
+    v.point(.Some((1.0, 1.0)))
+    let q = v.probe() ?? fail std.NotFound {}
+    assert q.at.len() == 0
+}
+
+test "a side view starts fitted" {
+    let l = Layer.image("x", ["z", "y", "x"], Raster { source: 1, dtype: .U8, comps: 1, levels: [[60, 700, 900]] })
+    let v = open([l])
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    v.zoom_at(1.0, 1.0, 3.0)
+    v.make(.Order { order: [1, 0, 2] })
+    let f = v.frame(now + 1.0)
+    assert f.shots[0].view.camera.home && f.shots[0].rough
+    // A picture from another side says nothing about where things are now.
+    assert near(f.hung[0].x, 0.0) && near(f.hung[0].wide, 1000.0)
+    assert near(v.replica.scene.eye(v.canvas).x, 449.5)
+}
+
+test "an empty layer without end has no image to go back to" {
+    let v = open([square(400, [5], true)])
+    let raster = Raster { source: 0, dtype: .U32, comps: 1, levels: [[1000000001, 1000000001, 1000000001]] }
+    v.make(.Insert { layer: Layer.labels("Labels", ["t", "y", "x"], raster) })
+    echo(mut v, v.frame(1.0))
+    v.make(.Set { layer: 2, to: .Kind { kind: .Image } })
+    assert v.replica.scene.layers[1].kind == .Labels
 }

@@ -87,14 +87,20 @@ pub fn Source.raster(s: Source, drop: Option<u64>) -> vein.core.Raster {
     vein.core.Raster { source: 0, dtype: s.wire(), comps: s.comps, levels }
 }
 
-/// Pixels of a tile and its size.
-pub struct Tile { pub h: u64, pub w: u64, pub bytes: Vec<u8> }
+/// Pixels of a tile and its size. Not `whole` when time ran out; what is missing is 0.
+pub struct Tile { pub h: u64, pub w: u64, pub bytes: Vec<u8>, pub whole: bool }
 
 /// The most stored pixels worth reading for one tile of an overview or one volume, which takes some ten seconds.
 pub const LARGEST: f64 = 17179869184.0
 
-/// Reads one tile in the sample type the viewer receives.
-pub fn Library.tile(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Tile needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+/// Whether the clock has passed `until`, which counts like `std.sys.Clock.now`.
+pub fn late(until: Option<u64>) -> bool needs { std.sys.Clock } { if until is .Some(t) { std.sys.Clock.now() >= t } else { false } }
+
+/// Reads one tile in the sample type the painter and other programs receive. One that must be
+/// computed stops at `until`, but the next call goes on from there.
+pub fn Library.tile(lib: Library, p: Plane, level: u64, ty: u64, tx: u64, until: Option<u64>) -> Tile
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
     if level >= p.levels.len() { fail bad("no such level") }
     let l = p.levels[level]
     if ty > l.h / vein.core.TILE || tx > l.w / vein.core.TILE { fail bad("no such tile") }
@@ -104,7 +110,15 @@ pub fn Library.tile(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Til
     while p.levels[stored].derived { stored -= 1 }
     let part = area(p.levels[stored], ty, tx, 1 << (level - stored))
     if stored < level && part.h.to_f64() * part.w.to_f64() > LARGEST { fail bad("too large for an overview: zoom in, or store smaller levels in the file") }
-    Tile { h, w, bytes: lib.pixels(p, level, ty, tx)? }
+    if stored == level { return Tile { h, w, bytes: lib.gather(p, level, part, false)?, whole: true } }
+    let (bytes, whole) = lib.halved(p, level, ty, tx, until)?
+    Tile { h, w, bytes, whole }
+}
+
+/// Whether a tile takes next to no work: it is computed and still in memory.
+pub fn Library.kept(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> bool {
+    if !p.levels[level].derived { return false }
+    lib.cache.with { c => c.contains(lib.name(p, level, ty, tx)) }
 }
 
 /// Height and width of a tile, cropped to the level.
@@ -114,11 +128,6 @@ pub fn extent(l: vein.core.Level, ty: u64, tx: u64) -> (u64, u64) {
         if top >= l.h { 0 } else { std.num.min(l.h - top, vein.core.TILE) },
         if left >= l.w { 0 } else { std.num.min(l.w - left, vein.core.TILE) },
     )
-}
-
-priv fn Library.pixels(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
-    if p.levels[level].derived { return lib.halved(p, level, ty, tx)? }
-    lib.gather(p, level, area(p.levels[level], ty, tx, 1), false)?
 }
 
 /// A rectangle of a level.
@@ -190,39 +199,59 @@ priv fn Library.gather(lib: Library, p: Plane, level: u64, part: Area, scan: boo
     to_wire(move out, s.sample, s.labels)
 }
 
-/// Averages the four tiles of the level below that make up this one.
+/// The key of a computed tile.
 @overflow(wrap)
-priv fn Library.halved(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
-    let s = lib.sources[p.source]
+priv fn Library.name(lib: Library, p: Plane, level: u64, ty: u64, tx: u64) -> Key {
     let plane = (p.row * 64 + p.col) * 2 + (if p.picked { 1 } else { 0 })
-    for i in 0..p.at.len() { plane = plane * s.levels[0].shape[i] + p.at[i] }
-    let across = p.levels[level].w / vein.core.TILE + 1
-    let key = Key { source: p.source, level, part: .Tile, plane, at: ty * across + tx }
-    if lib.recall(key) is .Some(hit) { return move hit }
+    for i in 0..p.at.len() { plane = plane * lib.sources[p.source].levels[0].shape[i] + p.at[i] }
+    Key { source: p.source, level, part: .Tile, plane, at: ty * (p.levels[level].w / vein.core.TILE + 1) + tx }
+}
+
+/// Averages the four tiles of the level below that make up this one. Says whether it got to all;
+/// without time for any there are no bytes.
+priv fn Library.halved(lib: Library, p: Plane, level: u64, ty: u64, tx: u64, until: Option<u64>) -> (Vec<u8>, bool)
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
+    let s = lib.sources[p.source]
+    let key = lib.name(p, level, ty, tx)
+    if lib.recall(key) is .Some(hit) { return (move hit, true) }
     let kind = s.wire()
     let (h, w) = extent(p.levels[level], ty, tx)
+    if late(until) { return ([], false) }
     let out = Vec.zeroed_u8(h * w * s.comps * kind.size())
+    let whole = true
     if !p.levels[level - 1].derived {
         // Stored pixels are read as one block, so that chunks as large as four tiles are read once.
         let from = area(p.levels[level - 1], ty, tx, 2)
         shrink(lib.gather(p, level - 1, from, true)?, from.h, from.w, s.comps, kind, p.picked, mut out, 0, w)
     } else {
         let quarters = [0u64, 1, 2, 3]
-        let parts: Vec<Result<Vec<u8>, Bad>> = std.tasks.par_map_dynamic(quarters, 1) { q =>
+        let parts: Vec<Result<(Vec<u8>, bool), Bad>> = std.tasks.par_map_dynamic(quarters, 1) { q =>
             try {
                 let (ch, cw) = extent(p.levels[level - 1], ty * 2 + q / 2, tx * 2 + q % 2)
-                if ch == 0 || cw == 0 { [] } else { lib.halved(p, level - 1, ty * 2 + q / 2, tx * 2 + q % 2)? }
+                if ch == 0 || cw == 0 { ([], true) } else { lib.halved(p, level - 1, ty * 2 + q / 2, tx * 2 + q % 2, until)? }
             }
         }
         for q in quarters {
             let (ch, cw) = extent(p.levels[level - 1], ty * 2 + q / 2, tx * 2 + q % 2)
-            let part: [u8] = match parts[q] { .Ok { value } => value, .Err { error } => fail error.clone() }
-            let to = (q / 2 * w + q % 2) * vein.core.TILE / 2
-            shrink(part, ch, cw, s.comps, kind, p.picked, mut out, to, w)
+            match parts[q] {
+                .Ok { value: (part, done) } => {
+                    whole = whole && done
+                    if part.len() == 0 { continue }
+                    shrink(part, ch, cw, s.comps, kind, p.picked, mut out, (q / 2 * w + q % 2) * vein.core.TILE / 2, w)
+                },
+                .Err { error } => fail error.clone(),
+            }
         }
     }
-    lib.keep(key, out.clone())
-    move out
+    if whole { lib.keep(key, out.clone()) }
+    (move out, whole)
+}
+
+/// One pixel of the full resolution as it is in the file.
+pub fn Library.pixel(lib: Library, p: Plane, y: u64, x: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    if y >= p.levels[0].h || x >= p.levels[0].w { fail bad("index out of range") }
+    lib.gather(p, 0, Area { top: y, left: x, h: 1, w: 1 }, false)?
 }
 
 // ── Data range ──────────────────────────────────────────────────────────────────────────────
@@ -240,7 +269,7 @@ pub fn Library.plane_range(lib: Library, p: Plane) -> Option<(f64, f64)> needs {
     let hi = std.f64.NEG_INFINITY
     let spots: Vec<(u64, u64)> = []
     for j in 0..ny { for i in 0..nx { spots.push((j * (rows - 1) / std.num.max(ny - 1, 1), i * (cols - 1) / std.num.max(nx - 1, 1))) } }
-    let ranges: Vec<Result<(f64, f64), Bad>> = std.tasks.par_map_dynamic(spots, 1) { spot => try { range_of(lib.pixels(p, level, spot.0, spot.1)?, kind) } }
+    let ranges: Vec<Result<(f64, f64), Bad>> = std.tasks.par_map_dynamic(spots, 1) { spot => try { range_of(lib.gather(p, level, area(p.levels[level], spot.0, spot.1, 1), false)?, kind) } }
     for one in ranges {
         match one {
             .Ok { value: (a, b) } => {

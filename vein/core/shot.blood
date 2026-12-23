@@ -1,58 +1,353 @@
-/// The 3D view. A window only turns the camera; the pictures come from the server, which has the
-/// whole volume: coarse ones while something moves, then a sharp one.
+/// Pictures. The server draws everything; a window asks for what it shows. An answer takes a while,
+/// so meanwhile the window moves the pictures it has: each one knows from where it was taken.
 namespace vein.core
 
-/// A picture to ask the server for.
+/// From where a picture is taken: the window, the camera and the sliders.
 @derive(std.Json)
-pub struct Shot { pub id: u64, pub canvas: Canvas, pub camera: Camera, pub coarse: bool }
+pub struct View { pub canvas: Canvas, pub camera: Camera, pub at: Vec<u64> }
 
-/// Where a window is in getting the pictures it wants.
-pub struct Reel {
-    priv next: u64,
-    /// Asked for and not here yet.
-    priv away: u64,
-    /// The picture on the screen is not of what the window shows now.
-    priv stale: bool,
-    /// The last one asked for was coarse.
-    priv rough: bool,
-    priv moved: f64,
+priv fn View.same(a: View, b: View) -> bool { a.canvas == b.canvas && a.camera.same(b.camera) && a.at == b.at }
+
+/// A picture to ask the server for. It takes the edits still on their way along, so it shows them
+/// whichever request is faster.
+@derive(std.Json)
+pub struct Shot {
+    /// The browser's name, which the page fills in.
+    pub client: str,
+    pub id: u64,
+    pub view: View,
+    pub rough: bool,
+    /// The number of the last batch of edits this window sent, and its edits if they may not have
+    /// arrived.
+    pub n: u64,
+    pub edits: Vec<Edit>,
 }
+
+@derive(Copy, Eq)
+priv enum Role {
+    /// What the window showed when it asked.
+    Main,
+    /// A slice that probably comes next.
+    Next,
+    /// The surroundings, blurred, for the edges while the window moves.
+    Wide,
+}
+
+/// A picture the page has or waits for.
+priv struct Print {
+    id: u64,
+    role: Role,
+    view: View,
+    order: Vec<u64>,
+    lens: Lens,
+    rough: bool,
+    here: bool,
+    whole: bool,
+    /// The server said no, so there is nothing to wait for.
+    refused: bool,
+    /// It shows at least this window's batches up to `last` and everybody's up to `rev`.
+    last: u64,
+    rev: u64,
+    /// When it was last on the screen.
+    used: u64,
+}
+
+/// The pictures of one window.
+pub struct Reel {
+    priv prints: Vec<Print>,
+    priv next: u64,
+    /// The last batches that changed how the scene looks, this window's own and anybody's.
+    priv own: u64,
+    priv rev: u64,
+    priv view: View,
+    priv moved: f64,
+    priv time: u64,
+}
+
+/// Where a picture goes on the canvas, in device pixels.
+@derive(std.Json, Copy)
+pub struct Hung { pub id: u64, pub x: f64, pub y: f64, pub wide: f64, pub high: f64 }
 
 /// Two pictures under way keep a slow connection busy without falling behind the pointer.
 priv const AHEAD: u64 = 2
 /// A sharp picture is worth it once nothing moved for this long.
 priv const REST_MS: f64 = 120.0
+/// How much more than the window a wide picture shows, and the most it may be magnified.
+priv const WIDER: f64 = 3.0
+priv const BLUR: f64 = 8.0
+/// Pixels of all pictures kept: 256 MB.
+priv const ROOM: f64 = 67108864.0
 
-pub fn Reel.new() -> Reel { Reel { next: 1, away: 0, stale: true, rough: false, moved: 0.0 } }
+pub fn Reel.new(view: View) -> Reel { Reel { prints: [], next: 1, own: 0, rev: 0, view: view.clone(), moved: 0.0, time: 0 } }
 
-/// The scene looks different now.
-pub fn Reel.expose(mut r: Reel) { r.stale = true }
-
-/// Whether the window waits for something, or will ask again.
-pub fn Reel.busy(r: Reel) -> bool { r.away > 0 || r.stale || r.rough }
-
-/// The next picture to ask for, if it is time.
-pub fn Reel.next_shot(mut r: Reel, now: f64, canvas: Canvas, camera: Camera) -> Option<Shot> {
-    if r.stale {
-        r.moved = now
-        if r.away >= AHEAD { return .None }
-        r.stale = false
-        r.rough = true
-    } else if r.rough && r.away == 0 && now - r.moved >= REST_MS { r.rough = false } else { return .None }
-    r.away += 1
-    r.next += 1
-    .Some(Shot { id: r.next - 1, canvas, camera: camera.clone(), coarse: r.rough })
-}
-
-/// A picture arrived, or never will.
-pub fn Reel.landed(mut r: Reel) { if r.away > 0 { r.away -= 1 } }
-
-/// Whether an edit changes what a 3D picture shows.
+/// Whether an edit changes how things look, besides the camera and the sliders, which every
+/// [[Shot]] has its own of.
 pub fn Edit.shows(e: Edit) -> bool {
     match e {
-        .Pointer { .. } | .Canvas { .. } | .Focus { .. } | .Select { .. } | .Choose { .. } => false,
+        .Camera { .. } | .Axis { .. } | .Pointer { .. } | .Canvas { .. } | .Focus { .. } | .Select { .. } => false,
+        .Set { to: .Name { .. }, .. } | .Set { to: .Label { .. }, .. } => false,
         _ => true,
     }
+}
+
+/// The scene looks different from this window's batch `own` on, or from everybody's `rev` on.
+pub fn Reel.expose(mut r: Reel, own: u64, rev: u64) {
+    r.own = std.num.max(r.own, own)
+    r.rev = std.num.max(r.rev, rev)
+}
+
+/// The same after a lost connection, when changes on their way may have been given up.
+pub fn Reel.restart(mut r: Reel, own: u64, rev: u64) {
+    r.own = own
+    r.rev = rev
+}
+
+/// Whether a picture shows, or will show, all that changed.
+priv fn Reel.fresh(r: Reel, p: Print) -> bool { p.last >= r.own && p.rev >= r.rev }
+
+/// A picture arrived. It shows this window's batches up to `last` and everybody's up to `rev`.
+pub fn Reel.land(mut r: Reel, id: u64, last: u64, rev: u64, whole: bool) {
+    let newest = true
+    for p in r.prints { if p.here && p.role == .Main && p.id > id { newest = false } }
+    for p in mut r.prints {
+        if p.id != id { continue }
+        p.here = true
+        p.whole = whole
+        p.last = last
+        p.rev = rev
+        // Later than whatever is on the screen.
+        if p.role == .Main && newest { p.used = r.time + 1 }
+    }
+}
+
+/// The server refused to draw a picture.
+pub fn Reel.refuse(mut r: Reel, id: u64) { for p in mut r.prints { if p.id == id { p.refused = true } } }
+
+/// The last of this window's batches that some picture shows.
+pub fn Reel.seen(r: Reel) -> u64 {
+    let last: u64 = 0
+    for p in r.prints { if p.here { last = std.num.max(last, p.last) } }
+    last
+}
+
+/// The pictures the page should keep or go on waiting for.
+pub fn Reel.ids(r: Reel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in r.prints { out.push(p.id) }
+    move out
+}
+
+// ── Asking ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn Viewer.view(v: Viewer) -> View { View { canvas: v.canvas, camera: v.replica.scene.camera.clone(), at: v.replica.scene.position() } }
+
+/// Whether two pictures differ only by where the camera is.
+priv fn Print.beside(p: Print, view: View, order: [u64], solid: bool) -> bool {
+    p.view.at == view.at && p.order == order && p.lens.solid == solid && (!solid || p.view.camera.angles == view.camera.angles)
+}
+
+/// Whether there is an up to date picture of exactly `view`: on its way, here or refused, and sharp.
+priv fn Reel.has(r: Reel, view: View) -> (bool, bool) {
+    let (any, sharp) = (false, false)
+    for p in r.prints {
+        // One with something missing has to be asked for again.
+        if !r.fresh(p) || !p.view.same(view) || (p.here && !p.whole) { continue }
+        any = true
+        if !p.rough { sharp = true }
+    }
+    (any, sharp)
+}
+
+/// Whether the window shows a sharp picture of what it should.
+pub fn Viewer.sharp(v: Viewer) -> bool {
+    let view = v.view()
+    for p in v.reel.prints { if ((p.here && p.whole) || p.refused) && !p.rough && v.reel.fresh(p) && p.view.same(view) { return true } }
+    false
+}
+
+/// Asks for pictures: rough ones while something changes, then a sharp one, then those that may be
+/// needed next.
+pub fn Viewer.order(mut v: Viewer, now: f64, mut shots: Vec<Shot>) {
+    v.reel.time += 1
+    let view = v.view()
+    if !v.reel.view.same(view) {
+        v.reel.view = view.clone()
+        v.reel.moved = now
+    }
+    v.forget()
+    // The last changes go out with a later batch.
+    if v.reel.own > v.replica.sent { return }
+    let (main, all): (u64, u64) = (0, 0)
+    for p in v.reel.prints { if !p.here && !p.refused {
+        all += 1
+        if p.role == .Main { main += 1 }
+    } }
+    let (any, sharp) = v.reel.has(view)
+    if !any {
+        v.reel.moved = now
+        if main < AHEAD { shots.push(v.ask(view, .Main, true)) }
+        return
+    }
+    if v.playing is .None && !v.sharp() {
+        if !sharp && main == 0 && now - v.reel.moved >= REST_MS { shots.push(v.ask(view, .Main, false)) }
+        return
+    }
+    for next in v.coming() {
+        if all >= AHEAD { return }
+        if v.reel.has(next).0 { continue }
+        shots.push(v.ask(next, .Next, true))
+        all += 1
+    }
+    if v.playing is .None && all < AHEAD && !v.surrounded() {
+        let eye = v.replica.scene.eye(v.canvas)
+        let camera = v.replica.scene.camera_at(Eye { zoom: eye.zoom / WIDER, ..eye })
+        shots.push(v.ask(View { camera, ..view }, .Wide, true))
+    }
+}
+
+priv fn Viewer.ask(mut v: Viewer, view: View, role: Role, rough: bool) -> Shot {
+    let id = v.reel.next
+    v.reel.next += 1
+    let s = v.replica.scene.clone()
+    s.camera = view.camera.clone()
+    v.reel.prints.push(Print {
+        id, role, view: view.clone(), order: s.order.clone(), lens: s.lens(view.canvas), rough, here: false, whole: false, refused: false, last: v.replica.sent, rev: v.replica.rev,
+        used: 0,
+    })
+    Shot { client: "", id, view: view.clone(), rough, n: v.replica.sent, edits: v.replica.underway() }
+}
+
+/// The slices that probably come next.
+priv fn Viewer.coming(v: Viewer) -> Vec<View> {
+    let s = v.replica.scene
+    let (axis, by) = v.heading
+    let out: Vec<View> = []
+    // Volumes are too large to load on a guess.
+    if s.solid || axis >= s.axes.len() || s.displays(axis) { return move out }
+    let len = s.axes[axis].len.to_i64()
+    for k in 1i64..(if v.playing is .Some(_) { 4 } else { 3 }) {
+        let at = s.axes[axis].at.to_i64() + by * k
+        if v.playing is .Some(_) { at = at % len }
+        if at < 0 || at >= len { break }
+        let view = v.view()
+        view.at[axis] = at.to_u64()
+        out.push(move view)
+    }
+    move out
+}
+
+/// Whether the pictures reach half a window beyond every edge.
+priv fn Viewer.surrounded(v: Viewer) -> bool {
+    let s = v.replica.scene
+    if s.camera.home { return true }
+    let view = v.view()
+    let lens = s.lens(v.canvas)
+    let (w, h) = (v.canvas.wide, v.canvas.high)
+    for p in v.reel.prints {
+        if !v.reel.fresh(p) || !p.beside(view, s.order, s.solid) || lens.dense > p.lens.dense * BLUR { continue }
+        // The first view shows everything.
+        if p.view.camera.home { return true }
+        let at = p.place(lens)
+        if at.x <= -0.5 * w && at.y <= -0.5 * h && at.x + at.wide >= 1.5 * w && at.y + at.high >= 1.5 * h { return true }
+    }
+    false
+}
+
+/// Drops pictures that are of no more use, on their way or here.
+priv fn Viewer.forget(mut v: Viewer) {
+    let s = v.replica.scene
+    let view = v.view()
+    let top: u64 = if v.top() is .Some(i) { v.reel.prints[i].id } else { 0 }
+    let (own, rev) = (v.reel.own, v.reel.rev)
+    v.reel.prints.retain { p =>
+        let fresh = p.last >= own && p.rev >= rev
+        let beside = p.beside(view, s.order, s.solid)
+        if p.here { p.id == top || fresh || beside } else if p.refused { fresh && p.view.same(view) } else if p.role == .Main { p.rough || (fresh && p.view.same(view)) } else {
+            fresh && p.view.canvas == view.canvas && (beside || p.view.camera.same(view.camera))
+        }
+    }
+    let room = ROOM
+    loop {
+        let (count, oldest): (f64, Option<u64>) = (0.0, .None)
+        for i in 0..v.reel.prints.len() {
+            let p = v.reel.prints[i]
+            if !p.here { continue }
+            count += p.view.canvas.wide * p.view.canvas.high
+            if p.id == top { continue }
+            let older = if oldest is .Some(k) { (v.reel.fresh(p), p.used) < (v.reel.fresh(v.reel.prints[k]), v.reel.prints[k].used) } else { true }
+            if older { oldest = .Some(i) }
+        }
+        if count <= room { return }
+        let _ = v.reel.prints.remove(oldest ?? return) ?? return
+    }
+}
+
+// ── Showing ─────────────────────────────────────────────────────────────────────────────────
+
+/// Where a picture lies in a window with this lens.
+priv fn Print.place(p: Print, lens: Lens) -> Hung {
+    let c = p.view.canvas
+    // Seen from another side it can only fill the window.
+    if p.lens.solid != lens.solid || p.lens.axes != lens.axes { return Hung { id: p.id, x: 0.0, y: 0.0, wide: lens.mid_x * 2.0, high: lens.mid_y * 2.0 } }
+    let k = lens.dense / p.lens.dense
+    let (x, y, _) = lens.see(p.lens.center[0], p.lens.center[1], p.lens.center[2])
+    Hung { id: p.id, x: x - p.lens.mid_x * k, y: y - p.lens.mid_y * k, wide: c.wide * k, high: c.high * k }
+}
+
+/// The best picture of what the window should show, else the last one it showed.
+priv fn Viewer.top(v: Viewer) -> Option<u64> {
+    let s = v.replica.scene
+    let view = v.view()
+    let best: Option<u64> = .None
+    let score: (u64, u64) = (0, 0)
+    for i in 0..v.reel.prints.len() {
+        let p = v.reel.prints[i]
+        if !p.here { continue }
+        let mine: (u64, u64) = if p.beside(view, s.order, s.solid) {
+            let exact = v.reel.fresh(p) && p.whole && p.view.same(view)
+            // Of outdated ones the newest is closest to the truth.
+            let rank: u64 = if exact { if p.rough { 5 } else { 6 } } else if v.reel.fresh(p) { 4 } else { 2 }
+            (if p.role == .Wide { rank - 1 } else { rank } + 1, p.id)
+        } else if p.role != .Wide && p.used > 0 { (1, p.used) } else { (0, 0) }
+        if mine > score {
+            score = mine
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Picks what goes on the screen, bottom first: the best picture, and below it others of the same
+/// slice where it leaves gaps.
+pub fn Viewer.hang(mut v: Viewer) -> Vec<Hung> {
+    let top = v.top() ?? return []
+    let s = v.replica.scene
+    let lens = s.lens(v.canvas)
+    let front = v.reel.prints[top].place(lens)
+    let out: Vec<Hung> = []
+    let gap = 0.01
+    if front.x > gap || front.y > gap || front.x + front.wide < v.canvas.wide - gap || front.y + front.high < v.canvas.high - gap {
+        let below: Vec<(u64, f64, u64)> = []
+        let t = v.reel.prints[top]
+        for i in 0..v.reel.prints.len() {
+            let p = v.reel.prints[i]
+            if i != top && p.here && p.beside(t.view, t.order, t.lens.solid) { below.push((if v.reel.fresh(p) { 1 } else { 0 }, p.lens.dense, i)) }
+        }
+        below.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 < b.1 { .Less } else { .Greater } }
+        for (_, _, i) in below {
+            let at = v.reel.prints[i].place(lens)
+            // It has nothing to add inside the best one.
+            if at.x >= front.x - gap && at.y >= front.y - gap && at.x + at.wide <= front.x + front.wide + gap && at.y + at.high <= front.y + front.high + gap { continue }
+            v.reel.prints[i].used = v.reel.time
+            out.push(at)
+        }
+    }
+    out.push(front)
+    v.reel.prints[top].used = v.reel.time
+    if v.reel.prints[top].role == .Next { v.reel.prints[top].role = .Main }
+    let at = v.reel.prints[top].view.at.clone()
+    v.shown = if at.len() == s.axes.len() { move at } else { s.position() }
+    move out
 }
 
 // ── Turning ─────────────────────────────────────────────────────────────────────────────────

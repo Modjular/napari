@@ -1,0 +1,70 @@
+/// Pictures of the scene. A browser shows them and `vein look` saves one, so everybody sees the same.
+namespace vein
+
+/// How long a picture that somebody waits for may take to read files, in nanoseconds. Then it shows
+/// what there is.
+pub const PATIENCE: u64 = 250000000
+
+/// Rough pictures of windows with more pixels than this have half the resolution.
+priv const PLENTY: f64 = 3000000.0
+
+/// A picture and the state it shows: the number of batches of edits, and the last one of whoever
+/// asked.
+pub struct Picture {
+    pub image: image.Image,
+    pub rev: u64,
+    pub last: u64,
+    /// Not every tile was read in time.
+    pub whole: bool,
+    /// Why something is missing for good; empty when nothing is.
+    pub fault: str,
+}
+
+/// Draws the scene as `client` sees it from `view`. `rough` trades sharpness for speed.
+pub fn Session.picture(s: Session, client: str, view: vein.core.View, rough: bool, patience: Option<u64>) -> Picture
+    needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
+    let until: Option<u64> = if patience is .Some(ns) { .Some(std.sys.Clock.now() + ns) } else { .None }
+    let fault = ""
+    for l in s.now().scene.layers { if l.visible && l.raster is .Some(_) && l.kind == .Image {
+        s.fit_contrast(l.id, false) catch { Bad { message } => if message != GONE { fault = message.clone() } }
+    } }
+    let (now, last) = s.seen_by(client)
+    let scene = now.scene.clone()
+    scene.apply(.Camera { camera: view.camera.clone() })
+    if view.at.len() == scene.axes.len() { for i in 0..view.at.len() { scene.apply(.Axis { axis: i, at: view.at[i] }) } }
+    let c = view.canvas
+    let shrink: f64 = if rough && (scene.solid || c.wide * c.high > PLENTY) { 2.0 } else { 1.0 }
+    scene.canvas = vein.core.Canvas {
+        wide: std.num.max(std.f64.round(c.wide / shrink), 1.0), high: std.num.max(std.f64.round(c.high / shrink), 1.0), ratio: c.ratio / shrink,
+    }
+    let (wide, high) = (scene.canvas.wide, scene.canvas.high)
+    if !(wide <= 8192.0 && high <= 8192.0 && scene.canvas.ratio > 0.0) { fail bad("the window is too large") }
+    let (w, h) = (wide.to_u64(), high.to_u64())
+    let out = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: Vec.zeroed_u8(w * h * 4) }
+    for i in 0..w * h { out.pixels[i * 4 + 3] = 255 }
+    let (whole, missing) = if scene.solid { (true, s.solid(scene, rough, mut out)) } else { s.flat(scene, until, mut out) }
+    Picture { image: out, rev: now.rev, last, whole, fault: if missing.len() > 0 { missing } else { fault } }
+}
+
+/// The picture as a file: small, or exact.
+pub fn Picture.file(p: Picture, small: bool) -> Vec<u8> fails { Bad } {
+    try { if small { image.jpeg_encode_420(p.image, 75)? } else { image.png_encode(p.image)? } } catch { _ => fail bad("could not write the picture") }
+}
+
+/// What the shared window shows, in words and as a PNG.
+pub fn Session.look(s: Session) -> (str, Vec<u8>) needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let scene = s.now().scene
+    let picture = s.picture("", vein.core.View { canvas: scene.canvas, camera: scene.camera.clone(), at: scene.position() }, false, .None)?
+    let v = vein.core.Viewer.new(s.now().scene.clone())
+    let pointer = ""
+    if v.probe() is .Some(p) {
+        pointer = p.label.clone()
+        let value = p.value.clone()
+        if p.at.len() > 0 { for x in s.value(p.layer, p.at)? { value.push(if value.len() > 0 { ", $x" } else { x.clone() }) } }
+        if value.len() > 0 { pointer.push(": $value") }
+    }
+    let report = v.report(pointer)
+    if picture.fault.len() > 0 { report.push("missing from the picture: ${picture.fault}\n") }
+    (report, picture.file(false)?)
+}

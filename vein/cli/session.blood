@@ -14,8 +14,8 @@ pub struct Session {
     pub vault: Mutex<Vault>,
 }
 
-/// The scene and the number of batches that made it.
-priv struct Live { rev: u64, scene: vein.core.Scene, ink: Ink }
+/// The scene, the number of batches that made it, and the last one of every browser.
+priv struct Live { rev: u64, scene: vein.core.Scene, ink: Ink, last: Map<str, u64> }
 
 /// What a browser starts from.
 @derive(std.Json)
@@ -25,12 +25,13 @@ pub struct Snapshot { pub session: str, pub rev: u64, pub scene: vein.core.Scene
 @derive(std.Json)
 pub struct Batch { pub rev: u64, pub client: str, pub edits: Vec<vein.core.Edit> }
 
-/// What a browser sends.
+/// What a browser sends. It numbers its batches, since the same one may arrive twice: with a
+/// picture that should show it, or again because the first answer got lost.
 @derive(std.Json)
-pub struct Change { pub client: str, pub edits: Vec<vein.core.Edit> }
+pub struct Change { pub client: str, pub n: Option<u64>, pub edits: Vec<vein.core.Edit> }
 
 pub fn Session.new(move lib: Library, move scene: vein.core.Scene, move id: str) -> Session {
-    Session { lib, id, live: Mutex.new(Live { rev: 0, scene, ink: Ink.new() }), vault: Mutex.new(Vault { volumes: [] }) }
+    Session { lib, id, live: Mutex.new(Live { rev: 0, scene, ink: Ink.new(), last: Map.new() }), vault: Mutex.new(Vault { volumes: [] }) }
 }
 
 pub fn Session.close(move s: Session) {
@@ -49,9 +50,21 @@ priv fn publish(mut live: Live, client: str, move edits: Vec<vein.core.Edit>) ne
     let _ = http.SseHub.publish(TOPIC, http.SseFrame.data(std.json.encode(Batch { rev: live.rev, client: client.clone(), edits })))
 }
 
-/// Applies a batch and tells everyone, its sender included.
-pub fn Session.change(s: Session, client: str, edits: [vein.core.Edit]) needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } {
+/// The scene now, for a picture that `client` asked for, and the number of its last batch in there.
+pub fn Session.seen_by(s: Session, client: str) -> (Snapshot, u64) {
+    let last = s.live.with({ mut live => live.last.get(client) ?? 0 })
+    (s.now(), last)
+}
+
+/// Applies a batch and tells everyone, its sender included, unless it did so before.
+pub fn Session.change(s: Session, client: str, n: Option<u64>, edits: [vein.core.Edit])
+    needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
     s.live.with({ mut live =>
+        if n is .Some(k) {
+            if k <= (live.last.get(client) ?? 0) { return }
+            let _ = live.last.insert(client.clone(), k)
+        }
         for e in edits {
             live.scene.apply(e)
             s.paint(mut live, e)
@@ -113,9 +126,9 @@ pub fn Session.fit_contrast(s: Session, layer: u64, slice: bool) needs { http.Ss
 
 // ── Pixels ──────────────────────────────────────────────────────────────────────────────────
 
-/// One tile of a layer as the browser gets it: its sample type and bytes, and whether it can
-/// change.
-pub struct Pixels { pub bytes: Vec<u8>, pub fixed: bool }
+/// One tile of a layer: its bytes, whether it can change, and whether there was time for all of it.
+/// Without time for any there are no bytes.
+pub struct Pixels { pub bytes: Vec<u8>, pub fixed: bool, pub whole: bool }
 
 /// Whether a layer is one of labels now.
 pub fn Session.is_labels(s: Session, layer: u64) -> bool {
@@ -131,24 +144,48 @@ priv fn origin(scene: vein.core.Scene, layer: u64) -> Origin fails { Bad } {
     Origin { labels: l.kind == .Labels, raster }
 }
 
-/// Reads a tile of a layer cut along two of its own axes, as `labels` or numbers. Who asks says
-/// which, because the layer may become the other while the request is on its way.
-pub fn Session.tile(s: Session, layer: u64, labels: bool, cut: vein.core.Cut, level: u64, ty: u64, tx: u64) -> Pixels needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+/// Reads a tile of a layer cut along two of its own axes, as `labels` or numbers, until the clock
+/// says `until`. Who asks says which, because the layer may become the other in the meantime.
+pub fn Session.tile(s: Session, layer: u64, labels: bool, cut: vein.core.Cut, level: u64, ty: u64, tx: u64, until: Option<u64>) -> Pixels
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
     let from = s.live.with({ mut live => try { origin(live.scene, layer)? } })
     let o = from?
     if labels && (o.raster.comps != 1 || o.raster.dtype == .F32) { fail bad("only images of whole numbers can be labels") }
     o.labels = labels
-    let bytes = s.lib.unpainted(o, cut, level, ty, tx)?
-    if !o.labels { return Pixels { bytes, fixed: true } }
-    s.live.with({ mut live => cover(live.ink, layer, o, cut, level, ty, tx, mut bytes) })
-    Pixels { bytes, fixed: false }
+    let (bytes, whole) = s.lib.unpainted(o, cut, level, ty, tx, until)?
+    if labels && bytes.len() > 0 { s.live.with({ mut live => cover(live.ink, layer, o, cut, level, ty, tx, mut bytes) }) }
+    Pixels { bytes, fixed: !labels, whole }
 }
 
-/// A tile without paint: from a file, or empty.
-priv fn Library.unpainted(lib: Library, o: Origin, cut: vein.core.Cut, level: u64, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+/// The samples of one pixel, at its position on every axis of the layer, as people read them.
+pub fn Session.value(s: Session, layer: u64, at: [u64]) -> Vec<str> needs { std.sys.Fs } fails { Bad } {
+    let from = s.live.with({ mut live => try { origin(live.scene, layer)? } })
+    let o = from?
+    let shape = o.raster.levels[0]
+    let n = shape.len()
+    if at.len() != n { fail bad("wrong number of axes") }
+    for i in 0..n { if at[i] >= shape[i] { fail bad("index out of range") } }
+    let cut = vein.core.Cut { row: n - 2, col: n - 1, at: at.to_vec() }
+    let bytes = if o.raster.source > 0 { s.lib.pixel(s.lib.plane(o.raster.source, n - 2, n - 1, at, o.labels)?, at[n - 2], at[n - 1])? } else { Vec.zeroed_u8(4) }
+    let kind = o.raster.dtype
+    if o.labels {
+        bytes = widened(move bytes, kind)
+        kind = .U32
+        s.live.with({ mut live => live.ink.cover(layer, shape, cut, at[n - 2], at[n - 1], 1, 1, 1.0, 1.0, mut bytes) })
+    }
+    let out: Vec<str> = []
+    for c in 0..o.raster.comps { out.push(vein.core.brief(value_at(bytes, c, kind))) }
+    move out
+}
+
+/// A tile without paint, from a file or empty, and whether there was time for all of it.
+priv fn Library.unpainted(lib: Library, o: Origin, cut: vein.core.Cut, level: u64, ty: u64, tx: u64, until: Option<u64>) -> (Vec<u8>, bool)
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
     if o.raster.source > 0 {
-        let t = lib.tile(lib.plane(o.raster.source, cut.row, cut.col, cut.at, o.labels)?, level, ty, tx)?
-        return if o.labels { widened(move t.bytes, o.raster.dtype) } else { move t.bytes }
+        let t = lib.tile(lib.plane(o.raster.source, cut.row, cut.col, cut.at, o.labels)?, level, ty, tx, until)?
+        return (if o.labels { widened(move t.bytes, o.raster.dtype) } else { move t.bytes }, t.whole)
     }
     let shape = o.raster.levels[0]
     if cut.at.len() != shape.len() || cut.row >= shape.len() || cut.col >= shape.len() || cut.row == cut.col { fail bad("wrong number of axes") }
@@ -156,7 +193,7 @@ priv fn Library.unpainted(lib: Library, o: Origin, cut: vein.core.Cut, level: u6
     if level >= levels.len() { fail bad("no such level") }
     let (h, w) = extent(levels[level], ty, tx)
     if h == 0 || w == 0 { fail bad("no such tile") }
-    Vec.zeroed_u8(h * w * 4)
+    (Vec.zeroed_u8(h * w * 4), true)
 }
 
 /// Whole numbers as the 32 bits labels travel in.
@@ -176,7 +213,7 @@ priv fn cover(ink: Ink, layer: u64, o: Origin, cut: vein.core.Cut, level: u64, t
 // ── Painting ────────────────────────────────────────────────────────────────────────────────
 
 /// Carries out what an edit does to the pixels of a layer of labels.
-priv fn Session.paint(s: Session, mut live: Live, e: vein.core.Edit) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn Session.paint(s: Session, mut live: Live, e: vein.core.Edit) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     match e {
         .Paint { layer, stroke } => {
             let o = origin(live.scene, layer) catch { _ => return }
@@ -206,7 +243,7 @@ priv fn Session.paint(s: Session, mut live: Live, e: vein.core.Edit) needs { std
 priv const FILL_LIMIT: u64 = 1 << 26
 
 /// Gives the connected pixels with the label at (`y`, `x`) of a slice the label `value`.
-priv fn Session.fill(s: Session, mut live: Live, layer: u64, cut: vein.core.Cut, y: u64, x: u64, value: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+priv fn Session.fill(s: Session, mut live: Live, layer: u64, cut: vein.core.Cut, y: u64, x: u64, value: u32) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     let o = origin(live.scene, layer)?
     let shape = o.raster.levels[0]
     if !o.labels || cut.row >= shape.len() || cut.col >= shape.len() || y >= shape[cut.row] || x >= shape[cut.col] { return }
@@ -222,7 +259,7 @@ priv fn Session.fill(s: Session, mut live: Live, layer: u64, cut: vein.core.Cut,
         let (r, c) = next.pop() ?? return
         let t = r / side * across + c / side
         if tiles[t].len() == 0 {
-            let bytes = s.lib.unpainted(o, cut, 0, r / side, c / side)?
+            let (bytes, _) = s.lib.unpainted(o, cut, 0, r / side, c / side, .None)?
             cover(live.ink, layer, o, cut, 0, r / side, c / side, mut bytes)
             for i in 0..bytes.len() / 4 { tiles[t].push(std.bytes.load_u32_le(bytes, i * 4)) }
         }

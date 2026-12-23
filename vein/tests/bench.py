@@ -45,9 +45,9 @@ def make(folder):
         store[...] = volume
 
 
-def shot(server, coarse, angles=(20, 30, 10)):
+def shot(server, rough, angles=(20, 30, 10)):
     camera = {'home': True, 'center': [0, 0, 0], 'zoom': 1, 'angles': angles}
-    server.post('/api/shot', {'id': 1, 'canvas': {'wide': 1400, 'high': 900, 'ratio': 1}, 'camera': camera, 'coarse': coarse})
+    server.shot(900, 1400, camera, rough)
 
 
 def edit(server, change):
@@ -82,9 +82,9 @@ def solid(name):
             yield 'first sharp', timed(lambda: shot(server, False))
             for style in ('mip', 'iso', 'translucent'):
                 edit(server, {'Set': {'layer': 1, 'to': {'Rendering': {'name': style}}}})
-                for coarse in (True, False):
-                    turns = [timed(lambda a=a: shot(server, coarse, a)) for a in ((0, 0, 0), (20, 30, 10), (50, 60, 0), (90, 5, 40))]
-                    yield f'{style} {"rough" if coarse else "sharp"}', statistics.mean(turns)
+                for rough in (True, False):
+                    turns = [timed(lambda a=a: shot(server, rough, a)) for a in ((0, 0, 0), (20, 30, 10), (50, 60, 0), (90, 5, 40))]
+                    yield f'{style} {"rough" if rough else "sharp"}', statistics.mean(turns)
             yield 'peak MB', int(Path(f'/proc/{server.process.pid}/status').read_text().split('VmHWM:')[1].split()[0]) / 1000
         finally:
             server.close()

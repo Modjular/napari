@@ -1,5 +1,5 @@
-/// The HTTP side: the viewer's static files, and an API that hands out tiles and keeps everyone's
-/// scene the same.
+/// The HTTP side: the viewer's static files, and an API that hands out pictures and numbers and keeps
+/// everyone's scene the same.
 namespace vein.server
 
 priv const ROUTE_PAGE: u32 = 1
@@ -13,6 +13,7 @@ priv const ROUTE_LOOK: u32 = 8
 priv const ROUTE_TILE: u32 = 9
 priv const ROUTE_SAVE: u32 = 10
 priv const ROUTE_SHOT: u32 = 11
+priv const ROUTE_VALUE: u32 = 12
 
 /// Requests that may wait for a worker before the server answers 503.
 priv const QUEUE: u64 = 256
@@ -34,6 +35,7 @@ priv layer Pages: http.Exchange needs { http.SseHub } {
         b.add_with_plan(http.Method.Post, "/api/contrast/{layer}", ROUTE_CONTRAST, work)?
         b.add_with_plan(http.Method.Get, "/api/look", ROUTE_LOOK, work)?
         b.add_with_plan(http.Method.Get, "/api/tile/{layer}/{level}/{ty}/{tx}", ROUTE_TILE, work)?
+        b.add_with_plan(http.Method.Get, "/api/value/{layer}", ROUTE_VALUE, work)?
         b.add_with_plan(http.Method.Post, "/api/shot", ROUTE_SHOT, work)?
         b.add_with_plan(http.Method.Get, "/api/save/{part}", ROUTE_SAVE, work)?
     }
@@ -63,7 +65,7 @@ priv fn type_of(name: str) -> str {
     if name.ends_with(".wasm") { "application/wasm" } else { "application/octet-stream" }
 }
 
-priv layer Api(session: vein.Session, token: str): http.WorkerHandler needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } {
+priv layer Api(session: vein.Session, token: str): http.WorkerHandler needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if !authorized(req, token) { return http.Outcome.Reply(http.Response.status(401)) }
         if meta.route_id == ROUTE_EVENTS {
@@ -81,20 +83,20 @@ priv fn authorized(req: http.Request, token: str) -> bool {
 }
 
 priv fn answer(s: vein.Session, route: u32, req: http.Request) -> http.Response
-    needs { http.SseHub, std.sys.Fs, std.tasks.Tasks } fails { vein.Bad }
+    needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { vein.Bad }
 {
     if route == ROUTE_TILE {
         let level = number(req.param(1))?
         let layer = number(req.param(0))?
         let labels = if query(req, "as")? is .Some(kind) { kind == "labels" } else { s.is_labels(layer) }
-        let tile = s.tile(layer, labels, cut_of(req)?, level, number(req.param(2))?, number(req.param(3))?)?
+        let tile = s.tile(layer, labels, cut_of(req)?, level, number(req.param(2))?, number(req.param(3))?, .None)?
         return http.Response.bytes(200, move tile.bytes).with_header("Cache-Control", if tile.fixed { "private, max-age=86400, immutable" } else { "no-store" })
     }
     let r = match route {
         ROUTE_SCENE => http.Response.json(200, s.now()),
         ROUTE_EDIT => {
             let change: vein.Change = body(req)?
-            s.change(change.client, change.edits)
+            s.change(change.client, change.n, change.edits)
             http.Response.status(204)
         },
         ROUTE_SET => {
@@ -108,18 +110,24 @@ priv fn answer(s: vein.Session, route: u32, req: http.Request) -> http.Response
         },
         ROUTE_SHOT => {
             let shot: vein.core.Shot = body(req)?
-            let drawn = s.solid(shot.canvas, shot.camera, shot.coarse)?
-            let file = try { if shot.coarse { image.jpeg_encode_420(drawn, 75)? } else { image.png_encode(drawn)? } } catch { _ => fail vein.Bad { message: "could not write the picture" } }
-            http.Response.bytes(200, file).with_content_type(if shot.coarse { "image/jpeg" } else { "image/png" })
+            if shot.edits.len() > 0 { s.change(shot.client, .Some(shot.n), shot.edits) }
+            let p = s.picture(shot.client, shot.view, shot.rough, .Some(vein.PATIENCE))?
+            // Exact pixels are for pictures that stay.
+            let small = shot.rough || !p.whole
+            let fault = ""
+            std.url.encode_component(mut fault, p.fault)
+            http.Response.bytes(200, p.file(small)?).with_content_type(if small { "image/jpeg" } else { "image/png" })
+                .with_header("Vein-Shows", "${p.last} ${p.rev} ${p.whole}").with_header("Vein-Fault", fault)
         },
+        ROUTE_VALUE => http.Response.json(200, s.value(number(req.param(0))?, numbers(query(req, "at")? ?? "")?)?),
         ROUTE_SAVE => http.Response.bytes(200, s.part(s.named(query(req, "layer")? ?? "")?, number(req.param(0))?)?),
         _ => {
             // The words, a zero byte, and the PNG.
-            let picture = s.look()?
-            let raw: [u8] = picture.report
+            let (words, png) = s.look()?
+            let raw: [u8] = words
             let out = raw.to_vec()
             out.push(0)
-            out.append_move(move picture.png)
+            out.append_move(move png)
             http.Response.bytes(200, out)
         },
     }

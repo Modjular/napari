@@ -250,9 +250,16 @@ priv fn Viewer.corners(v: Viewer, i: u64, two: [f64]) -> Vec<f64> {
     move out
 }
 
-/// What the tool is drawing, as a sketch.
+/// What is not in any picture yet, as a sketch: what the tool is drawing, or the paint it left.
 pub fn Viewer.draft(v: Viewer) -> Sketch {
-    if v.sheet_under() is .Some(i) { return v.brush_ring(i) }
+    if v.sheet_under() is .Some(i) {
+        let out = Sketch { strokes: [], corners: [] }
+        let s = v.replica.scene
+        for (_, layer, stroke) in v.wet { if s.find(layer) is .Some(k) { s.wet(s.layers[k], stroke, v.shown, v.canvas, mut out) } }
+        let Sketch { strokes, .. } = v.brush_ring(i)
+        out.strokes.append_move(move strokes)
+        return move out
+    }
     let i = v.board() ?? return Sketch { strokes: [], corners: [] }
     let s = v.replica.scene
     let l = Layer.marks("", .Shapes, Marks.new(s.layers[i].rank()))
@@ -280,6 +287,7 @@ pub fn Viewer.draft(v: Viewer) -> Sketch {
 
 /// Whether the tool shows something of its own.
 pub fn Viewer.drafting(v: Viewer) -> bool {
+    if v.wet.len() > 0 { return true }
     if v.tool == .Paint || v.tool == .Erase { return v.sheet_under() is .Some(_) && v.replica.scene.pointer.len() > 0 }
     !(v.grip is .Free)
 }
@@ -392,5 +400,5 @@ pub fn Viewer.probe_marks(v: Viewer, l: Layer) -> Option<Probe> {
     for k in 0..here.len() { place.push(if k > 0 { ", ${brief(here[k])}" } else { brief(here[k]) }) }
     let hit = v.hit(i, x, y)
     let value = if hit is .Some(id) { "item $id" } else { "" }
-    .Some(Probe { label: "${l.name} [$place]", stage: 0, slot: .None, y: 0, x: 0, w: 0, mean: false, value })
+    .Some(Probe { label: "${l.name} [$place]", value, layer: l.id, at: [], version: l.version })
 }

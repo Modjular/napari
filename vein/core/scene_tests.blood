@@ -74,7 +74,7 @@ test "copies that edit at the same time end up the same" {
                 },
                 _ => if seen[who] < accepted.len() {
                     let (from, batch) = accepted[seen[who]].clone()
-                    copies[who].receive(batch, from == who)
+                    copies[who].receive(batch, from == who, 0)
                     seen[who] = seen[who] + 1
                 },
             }
@@ -93,7 +93,7 @@ test "copies that edit at the same time end up the same" {
             for who in 0u64..3 {
                 for i in seen[who]..accepted.len() {
                     let (from, batch) = accepted[i].clone()
-                    copies[who].receive(batch, from == who)
+                    copies[who].receive(batch, from == who, 0)
                 }
                 seen[who] = accepted.len()
             }

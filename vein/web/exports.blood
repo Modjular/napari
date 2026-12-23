@@ -62,36 +62,13 @@ pub fn vein_panel(h: u64) -> u32 {
     s.leave(json(s.viewer.panel()))
 }
 
-/// Leaves the `vein.core.Sheet` of a stage, or returns 0 when it is gone.
-@export("vein_sheet")
-pub fn vein_sheet(h: u64, stage: u32) -> u32 {
+/// Leaves the strokes of `vein.core.Viewer.draft`.
+@export("vein_draft")
+pub fn vein_draft(h: u64) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(h) else { return 0 }
     defer { std.hot.box_put<State>(h, move s) }
-    let sheet = s.viewer.sheet(stage.to_u64()) ?? return 0
-    s.leave(json(sheet))
-}
-
-/// Leaves the page tables of a stage.
-@export("vein_table")
-pub fn vein_table(h: u64, stage: u32) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(h) else { return 0 }
-    defer { std.hot.box_put<State>(h, move s) }
-    let table = if s.viewer.stage(stage.to_u64()) is .Some(t) { s.viewer.stages[t].page_table().to_vec() } else { return 0 }
-    s.leave(move table)
-}
-
-/// Leaves how a layer of marks looks now: the number of strokes, the strokes and the corners of a
-/// `vein.core.Sketch`. Layer 0 is what the tool is drawing.
-@export("vein_sketch")
-pub fn vein_sketch(h: u64, layer: u32) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(h) else { return 0 }
-    defer { std.hot.box_put<State>(h, move s) }
-    let vein.core.Sketch { strokes, corners } = s.viewer.sketch(layer.to_u64())
-    let out = Vec<u8>.with_capacity(strokes.len() + corners.len() + 4)
-    out.push_u32_le((strokes.len() / vein.core.STROKE).to_u32())
-    out.append_move(move strokes)
-    out.append_move(move corners)
-    s.leave(move out)
+    let vein.core.Sketch { strokes, .. } = s.viewer.draft()
+    s.leave(move strokes)
 }
 
 /// Leaves the 256 RGBA colors of a layer.

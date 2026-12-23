@@ -1,5 +1,5 @@
-/// One window on a scene: it turns gestures into edits, and [[Viewer.frame]] says what to load and
-/// draw. The browser runs it with a GPU behind it, the server with [[vein.paint]] to take pictures.
+/// One window on a scene: it turns gestures into edits, asks the server for pictures and says how to
+/// show them. It runs in the browser.
 namespace vein.core
 
 pub struct Viewer {
@@ -7,16 +7,8 @@ pub struct Viewer {
     pub canvas: Canvas,
     /// Somebody used this window since the last frame, so its size is the one worth sharing.
     priv active: bool,
-    pub stages: Vec<Stage>,
-    priv next_stage: u64,
-    /// Slider positions on screen, and those still loading.
+    /// Slider positions of the picture on the screen.
     pub shown: Vec<u64>,
-    priv loading: Option<Vec<u64>>,
-    priv since: f64,
-    priv blank: bool,
-    priv flights: Vec<Flight>,
-    priv next_id: u64,
-    priv time: u64,
     pub playing: Option<u64>,
     pub tool: Tool,
     /// What the tool is in the middle of.
@@ -24,18 +16,14 @@ pub struct Viewer {
     /// The layer the tool started on, and the axes that were on screen.
     pub held: (u64, u64, u64),
     priv stepped: f64,
-    /// The last step taken, to load the slice that probably comes next.
-    priv heading: (u64, i64),
+    /// The last step taken, to ask for the slice that probably comes next.
+    pub heading: (u64, i64),
     priv changed: bool,
-    /// The last strokes, oldest first, for tiles that were read before them.
-    priv strokes: Vec<(u64, Stroke)>,
-    priv blots: Vec<Blot>,
     pub reel: Reel,
-    /// Layers whose contrast limits were asked for.
-    priv ranged: Set<u64>,
+    /// Strokes of the brush that no picture shows yet: the batch they go out with, their layer and
+    /// where they are.
+    pub wet: Vec<(u64, u64, Stroke)>,
 }
-
-priv const STROKES: u64 = 400
 
 /// What the controls around the canvas show.
 @derive(std.Json)
@@ -53,81 +41,40 @@ pub struct Panel {
 pub fn Viewer.new(move scene: Scene) -> Viewer {
     let shown = scene.position()
     let focus = scene.focus
+    let canvas = scene.canvas
+    let reel = Reel.new(View { canvas, camera: scene.camera.clone(), at: shown.clone() })
     Viewer {
-        canvas: scene.canvas, replica: Replica.new(move scene), active: false, stages: [], next_stage: 1, shown, loading: .None,
-        since: 0.0, blank: true, flights: [], next_id: 1, time: 0, playing: .None, tool: .Pan, grip: .Free, held: (0, 0, 0),
-        stepped: 0.0, heading: (focus, 1), changed: true, strokes: [], blots: [], reel: Reel.new(), ranged: Set.new(),
+        replica: Replica.new(move scene), canvas, active: false, shown, playing: .None, tool: .Pan, grip: .Free, held: (0, 0, 0), stepped: 0.0,
+        heading: (focus, 1), changed: true, reel, wet: [],
     }
 }
 
 /// Makes an edit here and queues it for the server.
 pub fn Viewer.make(mut v: Viewer, move e: Edit) {
     v.active = true
-    if e is .Paint { layer, stroke } { v.stamp(layer, stroke) }
-    if e.shows() { v.reel.expose() }
+    let batch = v.replica.sent + 1
+    if e.shows() { v.reel.expose(batch, 0) }
+    if e is .Paint { layer, stroke } { v.wet.push((batch, layer, stroke.clone())) }
     v.replica.make(move e)
     v.let_go()
     v.changed = true
 }
 
-pub fn Viewer.receive(mut v: Viewer, edits: [Edit], mine: bool) {
-    let camera = v.replica.scene.camera.clone()
-    v.replica.receive(edits, mine)
+/// Takes batch `rev` from the server.
+pub fn Viewer.receive(mut v: Viewer, edits: [Edit], mine: bool, rev: u64) {
+    v.replica.receive(edits, mine, rev)
     v.let_go()
-    // One's own camera is in the pictures already asked for.
-    if !camera.same(v.replica.scene.camera) { v.reel.expose() }
-    // In the server's order, one's own again too, so everyone's last stroke is the same.
-    for e in edits {
-        if !(e is .Camera { .. }) && e.shows() { v.reel.expose() }
-        match e {
-            .Paint { layer, stroke } => v.stamp(layer, stroke),
-            .Fill { layer, .. } | .Undo { layer } | .Redo { layer } | .Set { layer, to: .Kind { .. } } => v.expire(layer),
-            _ => {},
-        }
-    }
+    // Pictures already asked for show one's own.
+    if !mine { for e in edits { if e.shows() { v.reel.expose(0, rev) } } }
     v.changed = true
 }
 
-/// Fetches the pixels of a layer again.
-priv fn Viewer.expire(mut v: Viewer, layer: u64) {
-    v.strokes.retain { s => s.0 != layer }
-    for i in 0..v.stages.len() { if v.stages[i].layer == layer { v.stages[i].tiles.expire() } }
-}
-
-/// Paints a stroke on the tiles that are here.
-priv fn Viewer.stamp(mut v: Viewer, layer: u64, stroke: Stroke) {
-    let i = v.stage_of(layer) ?? return
-    let n = v.replica.scene.find(layer) ?? return
-    let r = v.replica.scene.layers[n].raster ?? return
-    if !stroke.fits(r.levels[0]) { return }
-    // A stroke across the slices on this screen reaches too many tiles to be worth it.
-    if stroke.row != v.stages[i].row || stroke.col != v.stages[i].col { return v.expire(layer) }
-    for (spot, slot) in v.stages[i].tiles.all() { v.blot(i, spot, slot, stroke) }
-    if v.strokes.len() >= STROKES { let _ = v.strokes.remove(0) ?? return }
-    v.strokes.push((layer, stroke.clone()))
-}
-
-/// Queues the pixels of a stroke on one tile.
-pub fn Viewer.blot(mut v: Viewer, stage: u64, spot: Spot, slot: u64, stroke: Stroke) {
-    let t = v.stages[stage]
-    let n = v.replica.scene.find(t.layer) ?? return
-    let r = v.replica.scene.layers[n].raster ?? return
-    if spot.slice != slice_id(r.levels[0], Cut { row: t.row, col: t.col, at: stroke.at.clone() }) { return }
-    let k = t.levels[spot.level]
-    let (top, left) = (spot.ty * TILE, spot.tx * TILE)
-    let runs = stroke.runs(top, left, std.num.min(k.h - top, TILE), std.num.min(k.w - left, TILE), k.fy, k.fx)
-    if runs.len() > 0 { v.blots.push(Blot { stage: t.id, slot, width: std.num.min(k.w - left, TILE), value: stroke.value, runs }) }
-}
-
-pub fn Viewer.restart(mut v: Viewer, move scene: Scene) {
-    v.replica.restart(move scene)
+/// Starts over from the server's scene after batch `rev`.
+pub fn Viewer.restart(mut v: Viewer, move scene: Scene, rev: u64) {
+    v.replica.restart(move scene, rev)
     v.let_go()
-    v.reel.expose()
-    // Whatever was painted meanwhile was missed.
-    for i in 0..v.stages.len() {
-        let layer = v.stages[i].layer
-        if v.replica.scene.find(layer) is .Some(n) && v.replica.scene.layers[n].kind == .Labels { v.expire(layer) }
-    }
+    v.wet = []
+    v.reel.restart(v.replica.sent + (if v.replica.waiting() { 1 } else { 0 }), rev)
     v.changed = true
 }
 
@@ -137,7 +84,6 @@ pub fn Viewer.resize(mut v: Viewer, canvas: Canvas) {
     if !(canvas.wide > 0.0 && canvas.high > 0.0 && canvas.ratio > 0.0) { return }
     if v.canvas == v.replica.scene.canvas { v.active = true }
     v.canvas = canvas
-    v.reel.expose()
     v.changed = true
 }
 

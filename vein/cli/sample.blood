@@ -1,6 +1,6 @@
 namespace vein
 
-/// A sample type as stored in a file. [[Sample.wire]] says what the browser receives instead.
+/// A sample type as stored in a file. [[Sample.wire]] says what it becomes in memory.
 @derive(Copy, Eq, Show)
 pub enum Sample { Bool, U8, I8, U16, I16, U32, I32, U64, I64, F16, F32, F64 }
 
@@ -13,8 +13,8 @@ pub fn Sample.size(s: Sample) -> u64 {
     }
 }
 
-/// The type sent to the GPU. WebGL2 has no 64-bit or filterable half textures, so those become
-/// `float32`, the same narrowing napari applies.
+/// The type the painters get. 64-bit numbers and halves become `float32`, the same narrowing napari
+/// applies.
 pub fn Sample.wire(s: Sample) -> vein.core.Dtype {
     match s {
         .Bool | .U8 => .U8,

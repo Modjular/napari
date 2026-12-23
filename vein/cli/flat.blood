@@ -1,0 +1,359 @@
+/// Layers of pixels in a flat view: reads the part of each that the window shows, at the resolution
+/// it shows it in, and paints it.
+namespace vein
+
+/// How far a level may be magnified before the next finer one is used. The square root of two
+/// picks the closest level.
+priv const MAGNIFY: f64 = 1.42
+/// Tiles of one layer in one picture.
+priv const MOST: u64 = 1024
+
+/// The part of a layer under a window: some tiles of one level.
+priv struct Patch {
+    layer: u64,
+    source: u64,
+    labels: bool,
+    cut: vein.core.Cut,
+    levels: Vec<vein.core.Level>,
+    number: u64,
+    /// The type of the samples and how many make a pixel.
+    kind: vein.core.Dtype,
+    comps: u64,
+    /// Where the first pixel of the window lies on the level, and level pixels per screen pixel.
+    y: f64,
+    x: f64,
+    sy: f64,
+    sx: f64,
+    /// The first row and column of tiles, how many there are down and across, and their bytes, row by
+    /// row.
+    top: u64,
+    left: u64,
+    tall: u64,
+    wide: u64,
+    tiles: Vec<Vec<u8>>,
+}
+
+/// The tiles that cover pixels `from..to` of a side `len` long.
+priv fn span(from: f64, to: f64, len: u64) -> (u64, u64) {
+    if to <= 0.0 || from >= len.to_f64() { return (0, 0) }
+    let a = std.num.max(from, 0.0).to_u64()
+    let b = std.num.min(std.f64.ceil(std.num.min(to, len.to_f64())).to_u64(), len)
+    if b <= a { (0, 0) } else { (a / vein.core.TILE, (b - 1) / vein.core.TILE + 1) }
+}
+
+/// The tiles a layer needs, not read yet. `None` when nothing of it is on the slice.
+priv fn vein.core.Scene.patch(s: vein.core.Scene, l: vein.core.Layer) -> Option<Patch> {
+    let raster = l.raster ?? return .None
+    let cut = s.cut(l, s.position()) ?? return .None
+    let c = s.canvas
+    let eye = s.eye(c)
+    let dense = eye.zoom * c.ratio
+    let (wy, wx) = eye.world(c, 0.0, 0.0)
+    let (row, col) = (cut.row, cut.col)
+    let levels = raster.pyramid(row, col)
+    let best: Option<Patch> = .None
+    for n in 0..levels.len() {
+        let k = levels[n]
+        let (sy, sx) = (1.0 / (dense * l.scale[row] * k.fy), 1.0 / (dense * l.scale[col] * k.fx))
+        // Few level pixels per screen pixel means magnified. Coarser levels only magnify more.
+        if best is .Some(p) && 1.0 / std.f64.sqrt(sy * sx) > MAGNIFY && p.tall.to_f64() * p.wide.to_f64() <= MOST.to_f64() { break }
+        let (y, x) = (((wy - l.origin[row]) / l.scale[row] + 0.5) / k.fy, ((wx - l.origin[col]) / l.scale[col] + 0.5) / k.fx)
+        let (top, bottom) = span(y, y + c.high * sy, k.h)
+        let (left, right) = span(x, x + c.wide * sx, k.w)
+        best = .Some(Patch {
+            layer: l.id, source: raster.source, labels: l.kind == .Labels, cut: vein.core.Cut { row, col, at: cut.at.clone() },
+            levels: levels.clone(), number: n, kind: l.pixel(), comps: raster.comps,
+            y, x, sy, sx, top, left, tall: bottom - top, wide: right - left, tiles: [],
+        })
+    }
+    // Finer levels may have more tiles than there is memory for.
+    let p = best ?? return .None
+    p.tiles = Vec.filled<Vec<u8>>(p.tall * p.wide, [])
+    .Some(move p)
+}
+
+/// Paints every visible layer over a black picture. Stops reading at `until` and shows what stands
+/// in for the rest; says whether nothing had to, and why something could not be read.
+pub fn Session.flat(s: Session, scene: vein.core.Scene, until: Option<u64>, mut out: image.Image) -> (bool, str)
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let patches: Vec<Patch> = []
+    for l in scene.layers { if l.visible && scene.patch(l) is .Some(p) { patches.push(p.clone()) } }
+    let (whole, fault) = s.gather(mut patches, until)
+    let bottom = true
+    for l in scene.layers {
+        if !l.visible { continue }
+        if l.marks is .Some(_) {
+            let film = Film.new(out.w.to_u64(), out.h.to_u64())
+            film.draw(scene.sketch(l, scene.position(), scene.canvas), false)
+            film.lay(l.opacity, l.blending, mut out.pixels)
+        }
+        for p in patches { if p.layer == l.id { p.paint(l, bottom, out.w.to_u64(), mut out.pixels) } }
+        bottom = false
+    }
+    (whole, fault)
+}
+
+/// Reads the tiles of all patches, those in the middle of the window first.
+priv fn Session.gather(s: Session, mut patches: Vec<Patch>, until: Option<u64>) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let jobs: Vec<(u64, u64, u64)> = []
+    for i in 0..patches.len() {
+        let p = patches[i]
+        for k in 0..p.tiles.len() {
+            // Twice the distance to the middle keeps this in whole numbers.
+            let dy = (k / p.wide * 2 + 1).to_i64() - p.tall.to_i64()
+            let dx = (k % p.wide * 2 + 1).to_i64() - p.wide.to_i64()
+            jobs.push(((dy * dy + dx * dx).to_u64(), i, k))
+        }
+    }
+    jobs.sort_by { a, b => a.0.cmp(b.0) }
+    let all: [Patch] = patches
+    let read: Vec<Result<Pixels, Bad>> = std.tasks.par_map_dynamic(jobs, 1) { job => try { s.piece(all[job.1], job.2, until)? } }
+    let whole = true
+    let fault = ""
+    for n in 0..jobs.len() {
+        match read[n] {
+            .Ok { value } => {
+                whole = whole && value.whole
+                patches[jobs[n].1].tiles[jobs[n].2] = value.bytes.clone()
+            },
+            // That somebody removed the layer meanwhile is no fault.
+            .Err { error } => if error.message != GONE { fault = error.message.clone() },
+        }
+    }
+    (whole, fault)
+}
+
+/// Tile `k` of a patch, or what stands in for it.
+priv fn Session.piece(s: Session, p: Patch, k: u64, until: Option<u64>) -> Pixels needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let (ty, tx) = (p.top + k / p.wide, p.left + k % p.wide)
+    if p.source == 0 || !late(until) {
+        let t = s.tile(p.layer, p.labels, p.cut, p.number, ty, tx, until)?
+        if t.bytes.len() > 0 { return move t }
+    }
+    Pixels { bytes: s.enlarged(p, ty, tx)?, fixed: false, whole: false }
+}
+
+/// A tile made of the closest coarser one that takes little work; no bytes without one.
+priv fn Session.enlarged(s: Session, p: Patch, ty: u64, tx: u64) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let side = vein.core.TILE
+    let plane = s.lib.plane(p.source, p.cut.row, p.cut.col, p.cut.at, p.labels)?
+    let here = p.levels[p.number]
+    for n in p.number + 1..p.levels.len() {
+        let k = p.levels[n]
+        let (fy, fx) = (here.fy / k.fy, here.fx / k.fx)
+        let (cy, cx) = (((ty * side).to_f64() * fy).to_u64() / side, ((tx * side).to_f64() * fx).to_u64() / side)
+        // Of the levels in the file only the smallest is sure to be quick.
+        if !(if k.derived { s.lib.kept(plane, n, cy, cx) } else { n + 1 == p.levels.len() || p.levels[n + 1].derived }) { continue }
+        let from = s.tile(p.layer, p.labels, p.cut, n, cy, cx, .None)?.bytes
+        let ((h, w), (fh, fw)) = (extent(here, ty, tx), extent(k, cy, cx))
+        let size = p.comps * p.kind.size()
+        let out = Vec<u8>.with_capacity(h * w * size)
+        for y in 0..h {
+            let row = std.num.min(((ty * side + y).to_f64() * fy).to_u64() - cy * side, fh - 1) * fw
+            for x in 0..w {
+                let at = (row + std.num.min(((tx * side + x).to_f64() * fx).to_u64() - cx * side, fw - 1)) * size
+                for b in 0..size { out.push(from[at + b]) }
+            }
+        }
+        return move out
+    }
+    []
+}
+
+// ── Painting ────────────────────────────────────────────────────────────────────────────────
+
+/// Rows painted together.
+priv const STRIP: u64 = 32
+/// Steps of the table of colors from one contrast limit to the other.
+priv const STEPS: u64 = 4096
+
+/// How numbers become colors and mix with what is below.
+priv struct Dip {
+    labels: bool,
+    lo: f32,
+    /// One over the distance between the limits.
+    per: f32,
+    gamma: f64,
+    /// Red, green and blue from 0 to 255: of every label, or in [[STEPS]].
+    colors: Vec<f32>,
+    opacity: f32,
+    /// How much of a color is added, how much of the old one stays, or only the darker of the two.
+    adds: bool,
+    covers: bool,
+    darkest: bool,
+}
+
+/// The value of alpha that means opaque.
+priv fn full(d: vein.core.Dtype) -> f32 { match d { .U8 => 255.0, .U16 => 65535.0, _ => 1.0 } }
+
+/// Like napari, the bottom layer never mixes with the canvas behind it.
+priv fn Dip.new(l: vein.core.Layer, bottom: bool) -> Dip {
+    let labels = l.kind == .Labels
+    let limits = l.limits ?? l.range
+    let covers = l.blending == "opaque" || (bottom && l.blending == "minimum")
+    let colors: Vec<f32> = []
+    let raw = l.colors()
+    let count: u64 = if labels { 256 } else { STEPS + 1 }
+    for n in 0..count {
+        let at = if labels { n.to_f64() } else { n.to_f64() / STEPS.to_f64() * 255.0 }
+        let i = std.num.min(at.to_u64(), 254)
+        let share = at - i.to_f64()
+        for c in 0u64..3 { colors.push((raw[i * 4 + c].to_f64() * (1.0 - share) + raw[i * 4 + 4 + c].to_f64() * share).to_f32()) }
+    }
+    Dip {
+        labels, lo: limits.lo.to_f32(), per: (1.0 / std.num.max(limits.hi - limits.lo, 1.0e-30)).to_f32(), gamma: l.gamma, colors,
+        opacity: if covers { 1.0 } else { l.opacity.to_f32() }, adds: l.blending == "additive", covers, darkest: l.blending == "minimum" && !bottom,
+    }
+}
+
+/// How far a value is from one limit to the other, from 0 to 1.
+@inline
+priv fn Dip.share(d: Dip, v: f32) -> f32 {
+    let t = std.num.clamp((v - d.lo) * d.per, 0.0, 1.0)
+    if d.gamma == 1.0 { t } else { std.f64.pow(t.to_f64(), d.gamma).to_f32() }
+}
+
+/// Mixes color `ink` from 0 to 255, `alpha` opaque, with one byte of the picture.
+@inline
+priv fn Dip.mix(d: Dip, ink: f32, alpha: f32, old: u8) -> u8 {
+    let under = old.to_f32()
+    let new = if d.darkest { std.num.min(ink, under) } else if d.adds { ink * alpha + under } else { ink * alpha + under * (1.0 - alpha) }
+    (std.num.min(new, 255.0) + 0.5).to_u8()
+}
+
+/// The pixels of a level on both sides of a screen pixel, counted from the first one used, and the
+/// share of the second.
+@derive(Copy)
+priv struct Pair { a: u32, b: u32, share: f32 }
+
+/// The pairs for `n` screen pixels that start at `at` and are `step` apart, the first screen pixel
+/// inside the level, and the first level pixel used.
+priv fn pairs(at: f64, step: f64, n: u64, len: u64, linear: bool) -> (Vec<Pair>, u64, u64) {
+    let out: Vec<Pair> = []
+    let (first, base): (u64, u64) = (0, 0)
+    let last = (len - 1).to_f64()
+    for i in 0..n {
+        let x = at + (i.to_f64() + 0.5) * step
+        if x < 0.0 || x >= len.to_f64() { continue }
+        let left = if linear { std.f64.floor(x - 0.5) } else { std.f64.floor(x) }
+        let a = std.num.max(left, 0.0).to_u64()
+        let b = if linear { std.num.min(left + 1.0, last).to_u64() } else { a }
+        if out.len() == 0 {
+            first = i
+            base = a
+        }
+        out.push(Pair { a: (a - base).to_u32(), b: (b - base).to_u32(), share: if linear { (x - 0.5 - left).to_f32() } else { 0.0 } })
+    }
+    (move out, first, base)
+}
+
+/// Paints the layer over a picture `w` pixels wide.
+priv fn Patch.paint(p: Patch, l: vein.core.Layer, bottom: bool, w: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    if p.tiles.len() == 0 { return }
+    let k = p.levels[p.number]
+    let linear = l.linear && !p.labels
+    let (rows, first_row, base_row) = pairs(p.y, p.sy, out.len() / 4 / w, k.h, linear)
+    let (cols, first_col, base_col) = pairs(p.x, p.sx, w, k.w, linear)
+    if rows.len() == 0 || cols.len() == 0 { return }
+    let d = Dip.new(l, bottom)
+    let used = cols[cols.len() - 1].b.to_u64() + 1
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w * 4 * STRIP, |band: u64, mut part: [u8]| -> () {
+        let line = Vec.filled<f32>(used * p.comps, 0.0)
+        let above = Vec.filled<f32>(used * p.comps, 0.0)
+        let (has, held) = (std.u64.MAX, std.u64.MAX)
+        for i in 0..part.len() / 4 / w {
+            let y = band * STRIP + i
+            if y < first_row || y - first_row >= rows.len() { continue }
+            let r = rows[y - first_row]
+            let (a, b) = (base_row + r.a.to_u64(), base_row + r.b.to_u64())
+            if held != a {
+                if has == a {
+                    std.mem.swap(mut line, mut above)
+                    std.mem.swap(mut held, mut has)
+                } else {
+                    p.read(a, base_col, mut above)
+                    held = a
+                }
+            }
+            if has != b {
+                p.read(b, base_col, mut line)
+                has = b
+            }
+            let (from, to) = ((i * w + first_col) * 4, (i * w + first_col + cols.len()) * 4)
+            if p.comps == 1 { d.mono(above, line, r.share, cols, linear, mut part[from..to]) } else {
+                d.color(above, line, r.share, cols, p.comps, full(p.kind), mut part[from..to])
+            }
+        }
+    })
+}
+
+/// Reads row `y` of the level from column `x` on as numbers. What is missing is not a number, and a
+/// label is the number of its color.
+@overflow(wrap)
+priv fn Patch.read(p: Patch, y: u64, x: u64, mut out: Vec<f32>) {
+    let side = vein.core.TILE
+    let k = p.levels[p.number]
+    let count = out.len() / p.comps
+    let done: u64 = 0
+    while done < count {
+        let tx = (x + done) / side
+        let wide = std.num.min(k.w - tx * side, side)
+        let from = x + done - tx * side
+        let n = std.num.min(wide - from, count - done) * p.comps
+        let at = done * p.comps
+        let tile: [u8] = p.tiles[(y / side - p.top) * p.wide + tx - p.left]
+        if tile.len() == 0 { for i in 0..n { out[at + i] = std.f32.NAN } } else {
+            let start = (y % side * wide + from) * p.comps * p.kind.size()
+            decode(tile[start..start + n * p.kind.size()], p.kind, p.labels, mut out, at)
+        }
+        done += n / p.comps
+    }
+}
+
+priv fn decode(raw: [u8], kind: vein.core.Dtype, labels: bool, mut out: Vec<f32>, at: u64) {
+    let n = raw.len() / kind.size()
+    match kind {
+        .U8 => for i in 0..n { out[at + i] = raw[i].to_f32() },
+        .U16 => for i in 0..n { out[at + i] = std.bytes.load_u16_le(raw, i * 2).to_f32() },
+        .U32 if labels => for i in 0..n {
+            let v = std.bytes.load_u32_le(raw, i * 4)
+            out[at + i] = if v == 0 { 0.0 } else { ((v - 1) % 255 + 1).to_f32() }
+        },
+        .F32 => for i in 0..n { out[at + i] = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)) },
+        _ => for i in 0..n { out[at + i] = value_at(raw, i, kind).to_f32() },
+    }
+}
+
+/// Paints a row of single numbers.
+@overflow(wrap)
+priv fn Dip.mono(d: Dip, above: [f32], below: [f32], share: f32, cols: [Pair], linear: bool, mut row: [u8]) {
+    for i in 0..cols.len() {
+        let c = cols[i]
+        let v = above[c.a.to_u64()]
+        if linear {
+            let (a, b) = (v + (above[c.b.to_u64()] - v) * c.share, below[c.a.to_u64()] + (below[c.b.to_u64()] - below[c.a.to_u64()]) * c.share)
+            v = a + (b - a) * share
+        }
+        if v != v || (d.labels && v == 0.0) { continue }
+        let n = (if d.labels { v.to_u64() } else { (d.share(v) * STEPS.to_f32() + 0.5).to_u64() }) * 3
+        for k in 0u64..3 { row[i * 4 + k] = d.mix(d.colors[n + k], d.opacity, row[i * 4 + k]) }
+    }
+}
+
+/// Paints a row of red, green, blue and maybe alpha, where `solid` is opaque.
+@overflow(wrap)
+priv fn Dip.color(d: Dip, above: [f32], below: [f32], share: f32, cols: [Pair], comps: u64, solid: f32, mut row: [u8]) {
+    for i in 0..cols.len() {
+        let c = cols[i]
+        let v: [f32; 4] = [0.0, 0.0, 0.0, solid]
+        for k in 0..comps {
+            let (a, b) = (c.a.to_u64() * comps + k, c.b.to_u64() * comps + k)
+            let (s, t) = (above[a] + (above[b] - above[a]) * c.share, below[a] + (below[b] - below[a]) * c.share)
+            v[k] = s + (t - s) * share
+        }
+        if v[0] != v[0] { continue }
+        let alpha = if d.covers { 1.0 } else { d.opacity * std.num.clamp(v[3] / solid, 0.0, 1.0) }
+        for k in 0u64..3 { row[i * 4 + k] = d.mix(d.share(v[k]) * 255.0, alpha, row[i * 4 + k]) }
+    }
+}

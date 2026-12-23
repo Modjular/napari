@@ -1,5 +1,5 @@
-/// Painting labels. The server owns the pixels; windows stamp the same strokes on the tiles they
-/// already have, so paint shows at once.
+/// Painting labels. The server owns the pixels; windows draw the strokes on top of the picture until
+/// one arrives that has them.
 namespace vein.core
 
 /// A piece of a brush stroke on one slice: a thick line with round ends through `path`.
