@@ -73,11 +73,9 @@ priv fn Film.show(mut f: Film, v: Volume, scene: vein.core.Scene, l: vein.core.L
         place.origin[i] = (0.5 - origin[i] / size[i]) / g.per[i] - 0.5
     }
     let limits = l.limits ?? l.range
-    let dye = Dye {
-        search: if v.subject.labels { .Label } else { match l.style.rendering { "iso" => .Skin, "translucent" => .Cloud, _ => .Peak } },
-        lo: (limits.lo - v.low) / v.step, hi: (limits.hi - v.low) / v.step, gamma: l.gamma, colors: l.colors(),
-    }
-    f.trace(g, place, lens, dye, if coarse || dye.search != .Skin { 1.0 } else { 0.5 }, !v.subject.labels && !(coarse && dye.search == .Peak))
+    let search: Search = if v.subject.labels { .Label } else { match l.style.rendering { "iso" => .Skin, "translucent" => .Cloud, _ => .Peak } }
+    let dye = Dye.new(search, (limits.lo - v.low) / v.step, (limits.hi - v.low) / v.step, l.gamma, l.colors())
+    f.trace(g, place, lens, dye, if coarse || search != .Skin { 1.0 } else { 0.5 }, !v.subject.labels && !(coarse && search == .Peak))
 }
 
 // ── Loading ─────────────────────────────────────────────────────────────────────────────────

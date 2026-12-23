@@ -113,7 +113,29 @@ pub enum Search {
 }
 
 /// How to draw a volume: contrast limits and threshold as cells, and 256 colors.
-pub struct Dye { pub search: Search, pub lo: f64, pub hi: f64, pub gamma: f64, pub colors: Vec<u8> }
+pub struct Dye {
+    pub search: Search,
+    pub lo: f64,
+    pub hi: f64,
+    pub gamma: f64,
+    pub colors: Vec<u8>,
+    /// For a cloud, colors and opacity from one limit to the other.
+    priv ramp: Vec<f32>,
+}
+
+priv const RAMP: u64 = 4096
+
+pub fn Dye.new(search: Search, lo: f64, hi: f64, gamma: f64, move colors: Vec<u8>) -> Dye {
+    let d = Dye { search, lo, hi, gamma, colors, ramp: [] }
+    if search != .Cloud { return move d }
+    for i in 0..RAMP {
+        let t = i.to_f64() / (RAMP - 1).to_f64()
+        let color = d.color(t)
+        for c in color { d.ramp.push(c.to_f32()) }
+        d.ramp.push(t.to_f32())
+    }
+    move d
+}
 
 /// Voxels per world unit along each axis, and where world position 0 lies in voxels.
 pub struct Place { pub size: [f64; 3], pub origin: [f64; 3] }
@@ -126,7 +148,7 @@ pub fn Film.trace(mut f: Film, g: Grid, place: Place, lens: vein.core.Lens, dye:
         let start = voxel(place, lens, 0.5, y.to_f64() + 0.5, 0.0)
         let next = voxel(place, lens, 1.5, y.to_f64() + 0.5, 0.0)
         let deep = voxel(place, lens, 0.5, y.to_f64() + 0.5, 1.0)
-        let ray = Ray { g, dye, along: [deep[0] - start[0], deep[1] - start[1], deep[2] - start[2]], from: start, smooth, pace: 1.0 }
+        let ray = Ray { g, dye, along: [deep[0] - start[0], deep[1] - start[1], deep[2] - start[2]], from: start, smooth, pace: 1.0, hint: 0.0 }
         let fastest = std.num.max(std.f64.abs(ray.along[0]), std.num.max(std.f64.abs(ray.along[1]), std.f64.abs(ray.along[2])))
         ray.pace = stride / fastest
         for x in 0..w {
@@ -151,10 +173,13 @@ priv struct Ray {
     /// Device pixels from one sample to the next.
     pace: f64,
     smooth: bool,
+    /// The step at which the last ray was brightest.
+    hint: f64,
 }
 
 /// Follows the ray through the volume and leaves what it finds.
-priv fn Ray.follow(r: Ray, lens: vein.core.Lens, place: Place, mut row: [f32], to: u64) {
+@overflow(wrap)
+priv fn Ray.follow(mut r: Ray, lens: vein.core.Lens, place: Place, mut row: [f32], to: u64) {
     let near = std.f64.NEG_INFINITY
     let far = std.f64.INFINITY
     for i in 0u64..3 {
@@ -168,58 +193,76 @@ priv fn Ray.follow(r: Ray, lens: vein.core.Lens, place: Place, mut row: [f32], t
         far = std.num.min(far, std.num.max(a, b))
     }
     if !(near < far) { return }
-    let k = std.f64.ceil(near / r.pace)
-    let last = std.f64.floor(far / r.pace)
+    let first = std.f64.ceil(near / r.pace)
+    let steps = std.f64.floor(far / r.pace) - first
     // A flat image is thinner than a step.
-    if k > last {
-        k = (near + far) * 0.5 / r.pace
-        last = k
+    if steps < 0.0 {
+        first = (near + far) * 0.5 / r.pace
+        steps = 0.0
     }
     let d = r.dye
     let n = r.g.bricks
-    let level: f64 = match d.search { .Peak => -1.0, .Skin => (d.lo + d.hi) * 0.5, .Cloud => d.lo, .Label => 0.0 }
-    let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    let brick: [i64; 3] = [-1, -1, -1]
+    let (h, w) = (r.g.shape[1], r.g.shape[2])
+    // Positions are whole numbers of 2^-32 voxels, which add up fast and exactly.
     let (vz, vy, vx) = (r.along[0] * r.pace, r.along[1] * r.pace, r.along[2] * r.pace)
+    let (z0, y0, x0) = (r.from[0] + vz * first, r.from[1] + vy * first, r.from[2] + vx * first)
+    let (sz, sy, sx) = (fixed(vz), fixed(vy), fixed(vx))
+    let (oz, oy, ox) = (fixed(z0), fixed(y0), fixed(x0))
+    let level: f32 = match d.search { .Peak => -1.0, .Skin => ((d.lo + d.hi) * 0.5).to_f32(), .Cloud => d.lo.to_f32(), .Label => 0.0 }
+    let top = d.hi.to_f32()
+    let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    // The color of a voxel as see-through as it is dark, for every voxel passed.
+    let (floor, ramp) = (d.lo.to_f32(), (RAMP - 1).to_f32() / std.num.max(d.hi - d.lo, 1.0e-30).to_f32())
+    let thick = std.num.min(std.f64.abs(vz) + std.f64.abs(vy) + std.f64.abs(vx), 1.0).to_f32()
+    let last = steps.to_i64()
+    let k: i64 = 0
+    if d.search == .Peak && r.hint >= first && r.hint <= first + steps {
+        // The ray beside this one was brightest here. Starting that bright, most bricks can be skipped.
+        let j = (r.hint - first).to_i64()
+        level = r.g.sample(oz + sz * j, oy + sy * j, ox + sx * j, r.smooth)
+        if level >= top { k = last + 1 }
+    }
+    // Steps per voxel, and where in a brick the ray leaves it.
+    let (iz, iy, ix) = (1.0 / vz, 1.0 / vy, 1.0 / vx)
+    let (ez, ey, ex) = (leaves(vz) - z0, leaves(vy) - y0, leaves(vx) - x0)
+    let brick: u64 = std.u64.MAX
     while k <= last {
-        let (z, y, x) = (r.from[0] + vz * k, r.from[1] + vy * k, r.from[2] + vx * k)
-        let (bz, by, bx) = (cell(z, r.g.shape[0]) / BRICK, cell(y, r.g.shape[1]) / BRICK, cell(x, r.g.shape[2]) / BRICK)
-        if bz.to_i64() != brick[0] || by.to_i64() != brick[1] || bx.to_i64() != brick[2] {
-            brick = [bz.to_i64(), by.to_i64(), bx.to_i64()]
-            if r.g.peaks[(bz * n[1] + by) * n[2] + bx].to_f64() <= level {
+        let (z, y, x) = (oz + sz * k, oy + sy * k, ox + sx * k)
+        let (bz, by, bx) = (whole(z, r.g.shape[0]) / BRICK, whole(y, h) / BRICK, whole(x, w) / BRICK)
+        let here = (bz * n[1] + by) * n[2] + bx
+        if here != brick {
+            brick = here
+            if r.g.peaks[here].to_f32() <= level {
                 // On to the first sample outside.
-                let out = std.f64.INFINITY
-                for (v, at, b, len) in [(vz, z, bz, r.g.shape[0]), (vy, y, by, r.g.shape[1]), (vx, x, bx, r.g.shape[2])] {
-                    if v > 0.0 { out = std.num.min(out, (((b + 1) * BRICK).to_f64() - at) / v) }
-                    if v < 0.0 && b > 0 { out = std.num.min(out, ((b * BRICK).to_f64() - at) / v) }
-                    if v < 0.0 && b == 0 { out = std.num.min(out, (-1.0 - at) / v) }
-                    if len == 0 { return }
-                }
-                k += std.num.max(std.f64.ceil(out + 1.0e-9), 1.0)
+                let exit = steps
+                if vz != 0.0 { exit = std.num.min(exit, ((bz * BRICK).to_f64() + ez) * iz) }
+                if vy != 0.0 { exit = std.num.min(exit, ((by * BRICK).to_f64() + ey) * iy) }
+                if vx != 0.0 { exit = std.num.min(exit, ((bx * BRICK).to_f64() + ex) * ix) }
+                k = std.num.max(exit, k.to_f64()).to_i64() + 1
                 continue
             }
         }
-        let v = if r.smooth { r.g.blend(z, y, x) } else { r.g.cells[(round(z, r.g.shape[0]) * r.g.shape[1] + round(y, r.g.shape[1])) * r.g.shape[2] + round(x, r.g.shape[2])].to_f64() }
+        let v = r.g.sample(z, y, x, r.smooth)
         if v > level {
             match d.search {
                 .Peak => {
                     level = v
-                    if v >= d.hi { break }
+                    r.hint = first + k.to_f64()
+                    if v >= top { break }
                 },
                 .Cloud => {
-                    let t = std.num.clamp((v - d.lo) / std.num.max(d.hi - d.lo, 1.0e-30), 0.0, 1.0)
-                    // As see-through as it is dark, for every voxel passed.
-                    let share = (1.0 - sum[3]) * t * std.num.min(std.f64.abs(vz) + std.f64.abs(vy) + std.f64.abs(vx), 1.0)
-                    let color = d.color(t)
-                    for i in 0u64..3 { sum[i] = sum[i] + color[i] * share }
+                    let i = std.num.min((v - floor) * ramp, (RAMP - 1).to_f32()).to_u64() * 4
+                    let share = (1.0 - sum[3]) * d.ramp[i + 3] * thick
+                    for c in 0u64..3 { sum[c] = sum[c] + d.ramp[i + c] * share }
                     sum[3] = sum[3] + share
                     if sum[3] > 0.98 { break }
                 },
                 .Skin | .Label => {
-                    let depth = k * r.pace
+                    let step = first + k.to_f64()
+                    let depth = step * r.pace
                     if depth > row[to + 4].to_f64() { return }
-                    let color = if d.search == .Label { d.label(v) } else { d.color(0.5) }
-                    let light = r.g.light(z, y, x, d.search == .Label, place, lens)
+                    let color = if d.search == .Label { d.label(v.to_u64()) } else { d.color(0.5) }
+                    let light = r.g.light(r.from[0] + vz * step, r.from[1] + vy * step, r.from[2] + vx * step, d.search == .Label, place, lens)
                     for i in 0u64..3 { row[to + i] = (color[i] * light).to_f32() }
                     row[to + 3] = 1.0
                     row[to + 4] = depth.to_f32()
@@ -227,15 +270,55 @@ priv fn Ray.follow(r: Ray, lens: vein.core.Lens, place: Place, mut row: [f32], t
                 },
             }
         }
-        k += 1.0
+        k += 1
     }
     if d.search == .Peak {
-        if level < 0.0 { level = 0.0 }
-        let color = d.color(std.num.clamp((level - d.lo) / std.num.max(d.hi - d.lo, 1.0e-30), 0.0, 1.0))
-        sum = [color[0], color[1], color[2], 1.0]
+        let color = d.color(std.num.clamp((std.num.max(level, 0.0).to_f64() - d.lo) / std.num.max(d.hi - d.lo, 1.0e-30), 0.0, 1.0))
+        sum = [color[0].to_f32(), color[1].to_f32(), color[2].to_f32(), 1.0]
     }
-    if d.search == .Peak || d.search == .Cloud { for i in 0u64..4 { row[to + i] = sum[i].to_f32() } }
+    if d.search == .Peak || d.search == .Cloud { for i in 0u64..4 { row[to + i] = sum[i] } }
 }
+
+priv const ONE: f64 = 4294967296.0
+
+@inline
+priv fn fixed(x: f64) -> i64 { std.f64.round(x * ONE).to_i64() }
+
+/// How far from its first voxel a ray leaves a brick. In the first one, backwards, the volume ends.
+@inline
+priv fn leaves(speed: f64) -> f64 { if speed > 0.0 { BRICK.to_f64() } else { 0.0 } }
+
+/// The cell below a fixed position.
+@inline
+priv fn whole(x: i64, len: u64) -> u64 { if x < 0 { 0 } else { std.num.min((x >> 32).to_u64(), len - 1) } }
+
+/// The value at a fixed position: between the eight voxels around it, or that of the nearest.
+@inline
+@overflow(wrap)
+priv fn Grid.sample(g: Grid, z: i64, y: i64, x: i64, smooth: bool) -> f32 {
+    let (h, w) = (g.shape[1], g.shape[2])
+    let c: [u16] = g.cells
+    if !smooth {
+        let half: i64 = 1 << 31
+        return c[(whole(z + half, g.shape[0]) * h + whole(y + half, h)) * w + whole(x + half, w)].to_f32()
+    }
+    let (cz, cy, cx) = (whole(z, g.shape[0]), whole(y, h), whole(x, w))
+    let dz = if cz + 1 < g.shape[0] { h * w } else { 0 }
+    let dy = if cy + 1 < h { w } else { 0 }
+    let dx: u64 = if cx + 1 < w { 1 } else { 0 }
+    let (fz, fy, fx) = (part(z), part(y), part(x))
+    let at = (cz * h + cy) * w + cx
+    let near = mix(mix(c[at].to_f32(), c[at + dx].to_f32(), fx), mix(c[at + dy].to_f32(), c[at + dy + dx].to_f32(), fx), fy)
+    let far = mix(mix(c[at + dz].to_f32(), c[at + dz + dx].to_f32(), fx), mix(c[at + dz + dy].to_f32(), c[at + dz + dy + dx].to_f32(), fx), fy)
+    mix(near, far, fz)
+}
+
+@inline
+priv fn mix(a: f32, b: f32, share: f32) -> f32 { a + (b - a) * share }
+
+/// What a fixed position has beyond the cell below it.
+@inline
+priv fn part(x: i64) -> f32 { if x < 0 { 0.0 } else { (x & 0xffff_ffff).to_f32() * 2.3283064365386963e-10 } }
 
 /// The cell below a position.
 @inline
@@ -300,7 +383,7 @@ priv fn Dye.color(d: Dye, t: f64) -> [f64; 3] {
     out
 }
 
-priv fn Dye.label(d: Dye, v: f64) -> [f64; 3] {
-    let i = v.to_u64() * 4
+priv fn Dye.label(d: Dye, v: u64) -> [f64; 3] {
+    let i = v * 4
     [d.colors[i].to_f64() / 255.0, d.colors[i + 1].to_f64() / 255.0, d.colors[i + 2].to_f64() / 255.0]
 }
