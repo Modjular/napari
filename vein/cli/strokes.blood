@@ -25,12 +25,59 @@ priv const BAND_ROWS: u64 = 16
 /// shaded by how they face the eye.
 pub fn Film.draw(mut f: Film, s: vein.core.Sketch, solid: bool) needs { std.tasks.Tasks } {
     let w = f.w
+    let faces = Bands.new(s.corners.len() / vein.core.CORNER / 3, f.h) { t => face_rows(s.corners, t * 3 * vein.core.CORNER) }
+    let lines = Bands.new(s.strokes.len() / vein.core.STROKE, f.h) { t => stroke_rows(s.strokes, t * vein.core.STROKE) }
     std.tasks.par_for_chunks_mut(mut f.dots.view_of_mut(), w * DOT * BAND_ROWS, |band: u64, mut part: [f32]| -> () {
         let top = band * BAND_ROWS
         let rows = part.len() / DOT / w
-        for t in 0..s.corners.len() / vein.core.CORNER / 3 { triangle(s.corners, t * 3 * vein.core.CORNER, solid, top, rows, w, mut part) }
-        for t in 0..s.strokes.len() / vein.core.STROKE { stroke(s.strokes, t * vein.core.STROKE, solid, top, rows, w, mut part) }
+        for t in faces.of(band) { triangle(s.corners, t.to_u64() * 3 * vein.core.CORNER, solid, top, rows, w, mut part) }
+        for t in lines.of(band) { stroke(s.strokes, t.to_u64() * vein.core.STROKE, solid, top, rows, w, mut part) }
     })
+}
+
+/// Which things to draw touch each band, in their order. Those of band `b` are
+/// `items[from[b]..from[b + 1]]`.
+priv struct Bands { items: Vec<u32>, from: Vec<u64> }
+
+/// Sorts `count` things on a picture `h` rows high. `rows` gives the first row of one and the row
+/// after its last, which may lie outside.
+priv fn Bands.new(count: u64, h: u64, rows: |u64| -> (f64, f64)) -> Bands {
+    let n = (h + BAND_ROWS - 1) / BAND_ROWS
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(count)
+    let from = Vec.filled<u64>(n + 2, 0)
+    for t in 0..count {
+        let (top, end) = rows(t)
+        let (a, b) = (std.num.max(top, 0.0), std.num.min(end, h.to_f64()))
+        // Also when one of them is not a number.
+        let span: (u32, u32) = if a < b { ((a.to_u64() / BAND_ROWS).to_u32(), ((std.f64.ceil(b).to_u64() - 1) / BAND_ROWS + 1).to_u32()) } else { (0, 0) }
+        for k in span.0..span.1 { from[k.to_u64() + 2] += 1 }
+        spans.push(span)
+    }
+    for k in 2..n + 2 { from[k] += from[k - 1] }
+    let items = Vec.filled<u32>(from[n + 1], 0)
+    for t in 0..count {
+        for k in spans[t].0..spans[t].1 {
+            items[from[k.to_u64() + 1]] = t.to_u32()
+            from[k.to_u64() + 1] += 1
+        }
+    }
+    Bands { items, from }
+}
+
+priv fn Bands.of(b: Bands, band: u64) -> [u32] { b.items[b.from[band]..b.from[band + 1]] }
+
+/// The pixels whose middle is between two places: the first, and the one after the last.
+priv fn middles(from: f64, to: f64) -> (f64, f64) { (std.f64.ceil(from - 0.5), std.f64.floor(to - 0.5) + 1.0) }
+
+priv fn stroke_rows(raw: [u8], from: u64) -> (f64, f64) {
+    let (ay, by) = (float(raw, from + 4), float(raw, from + 16))
+    let reach = float(raw, from + 24) + 0.5
+    middles(std.num.min(ay, by) - reach, std.num.max(ay, by) + reach)
+}
+
+priv fn face_rows(raw: [u8], from: u64) -> (f64, f64) {
+    let (a, b, c) = (float(raw, from + 4), float(raw, from + 20), float(raw, from + 36))
+    (std.f64.ceil(std.num.min(a, std.num.min(b, c)) - 0.5), std.f64.ceil(std.num.max(a, std.num.max(b, c)) - 0.5))
 }
 
 priv fn float(raw: [u8], at: u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(raw, at)).to_f64() }
@@ -51,9 +98,10 @@ priv fn stroke(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64, m
     let half = float(raw, from + 24)
     let border = float(raw, from + 28)
     let symbol = float(raw, from + 32).to_u64()
-    let reach = half + 1.0
-    let first = std.num.max(std.f64.floor(std.num.min(ay, by) - reach), top.to_f64())
-    let last = std.num.min(std.f64.ceil(std.num.max(ay, by) + reach), (top + rows).to_f64())
+    // Farther out nothing is covered, not even in part.
+    let reach = half + 0.5
+    let (up, down) = stroke_rows(raw, from)
+    let (first, last) = (std.num.max(up, top.to_f64()), std.num.min(down, (top + rows).to_f64()))
     if first >= last { return }
     let (dx, dy) = (bx - ax, by - ay)
     let long = dx * dx + dy * dy
@@ -68,8 +116,8 @@ priv fn stroke(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64, m
             low = std.num.max(low, std.num.min(s, t) - reach)
             high = std.num.min(high, std.num.max(s, t) + reach)
         }
-        let left = std.num.max(std.f64.floor(low - reach), 0.0)
-        let right = std.num.min(std.f64.ceil(high + reach), w.to_f64())
+        let (start, end) = middles(low - reach, high + reach)
+        let (left, right) = (std.num.max(start, 0.0), std.num.min(end, w.to_f64()))
         if left >= right { continue }
         for x in left.to_u64()..right.to_u64() {
             let px = x.to_f64() + 0.5
@@ -102,8 +150,8 @@ priv fn triangle(raw: [u8], from: u64, solid: bool, top: u64, rows: u64, w: u64,
         y[i] = float(raw, from + i * 16 + 4)
         z[i] = float(raw, from + i * 16 + 8)
     }
-    let first = std.num.max(std.f64.ceil(std.num.min(y[0], std.num.min(y[1], y[2])) - 0.5), top.to_f64())
-    let last = std.num.min(std.f64.ceil(std.num.max(y[0], std.num.max(y[1], y[2])) - 0.5), (top + rows).to_f64())
+    let (up, down) = face_rows(raw, from)
+    let (first, last) = (std.num.max(up, top.to_f64()), std.num.min(down, (top + rows).to_f64()))
     if first >= last { return }
     let area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])
     if area == 0.0 { return }

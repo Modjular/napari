@@ -86,10 +86,7 @@ pub struct Sketch { pub strokes: Vec<u8>, pub corners: Vec<u8> }
 priv fn put(mut out: Vec<u8>, x: f64) { out.push_u32_le(x.to_f32().to_bits()) }
 
 priv fn put_color(mut out: Vec<u8>, rgb: u32, alpha: u32) {
-    out.push(((rgb >> 16) & 255).to_u8())
-    out.push(((rgb >> 8) & 255).to_u8())
-    out.push((rgb & 255).to_u8())
-    out.push(alpha.to_u8())
+    out.push_u32_le(((rgb >> 16) & 255) | (rgb & 0xff00) | ((rgb & 255) << 16) | (alpha << 24))
 }
 
 @derive(Copy)
