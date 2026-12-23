@@ -1,0 +1,51 @@
+/// The pixel types that travel from the server to the GPU.
+namespace vein.core
+
+/// Edge length of one square tile in pixels. The server cuts tiles and the viewer plans them,
+/// so both sides read this constant.
+pub const TILE: u64 = 512
+
+/// A sample type WebGL2 has a texture format for. Wider or rarer source types are converted to
+/// one of these before they leave the server.
+@derive(Copy, Eq, Show)
+pub enum Dtype { U8, I8, U16, I16, U32, I32, F32 }
+
+pub fn Dtype.size(d: Dtype) -> u64 {
+    match d {
+        .U8 | .I8 => 1,
+        .U16 | .I16 => 2,
+        .U32 | .I32 | .F32 => 4,
+    }
+}
+
+pub fn Dtype.name(d: Dtype) -> str {
+    match d {
+        .U8 => "uint8",
+        .I8 => "int8",
+        .U16 => "uint16",
+        .I16 => "int16",
+        .U32 => "uint32",
+        .I32 => "int32",
+        .F32 => "float32",
+    }
+}
+
+pub fn Dtype.parse(name: str) -> Option<Dtype> {
+    for d in [Dtype.U8, Dtype.I8, Dtype.U16, Dtype.I16, Dtype.U32, Dtype.I32, Dtype.F32] {
+        if d.name() == name { return .Some(d) }
+    }
+    .None
+}
+
+/// The representable range of an integer type; `None` for floats.
+pub fn Dtype.range(d: Dtype) -> Option<(f64, f64)> {
+    match d {
+        .U8 => .Some((0.0, 255.0)),
+        .I8 => .Some((-128.0, 127.0)),
+        .U16 => .Some((0.0, 65535.0)),
+        .I16 => .Some((-32768.0, 32767.0)),
+        .U32 => .Some((0.0, 4294967295.0)),
+        .I32 => .Some((-2147483648.0, 2147483647.0)),
+        .F32 => .None,
+    }
+}

@@ -1,0 +1,192 @@
+/// The functions `app.js` calls. A viewer is an opaque handle; anything longer than a number is
+/// left in the viewer's outbox, whose length the call returns and [[vein_read]] copies out.
+namespace vein.web
+
+priv struct State { viewer: vein.core.Viewer, outbox: Vec<u8> }
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let raw: [u8] = text
+    raw.to_vec()
+}
+
+/// Opens a viewer on the JSON of `/api/meta`, or returns 0 when it cannot be read.
+@export("vein_open")
+pub fn vein_open(meta: [u8]) -> u64 {
+    let text = std.bytes.to_str(meta) catch { _ => return 0 }
+    let parsed: vein.core.Meta = std.json.decode(text) catch { _ => return 0 }
+    std.hot.box_new<State>(State { viewer: vein.core.Viewer.new(move parsed), outbox: [] })
+}
+
+/// Copies the outbox into `out`, which must hold as many bytes as the last call reported.
+@export("vein_read")
+pub fn vein_read(h: u64, mut out: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    for i in 0..std.num.min(out.len(), s.outbox.len()) { out[i] = s.outbox[i] }
+}
+
+/// Plans a frame at `now` milliseconds; leaves a `vein.core.Frame` as JSON.
+@export("vein_frame")
+pub fn vein_frame(h: u64, now: f64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return 0 }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.outbox = bytes_of(std.json.encode(s.viewer.frame(now)))
+    s.outbox.len().to_u32()
+}
+
+/// Leaves a `vein.core.Panel` as JSON.
+@export("vein_panel")
+pub fn vein_panel(h: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return 0 }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.outbox = bytes_of(std.json.encode(s.viewer.panel()))
+    s.outbox.len().to_u32()
+}
+
+/// Leaves the page tables of a layer.
+@export("vein_table")
+pub fn vein_table(h: u64, layer: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return 0 }
+    defer { std.hot.box_put<State>(h, move s) }
+    if layer.to_u64() >= s.viewer.layers.len() { return 0 }
+    s.outbox = s.viewer.table(layer.to_u64()).to_vec()
+    s.outbox.len().to_u32()
+}
+
+/// Leaves the 256 RGBA colors of a layer.
+@export("vein_lut")
+pub fn vein_lut(h: u64, layer: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return 0 }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.outbox = s.viewer.lut(layer.to_u64())
+    s.outbox.len().to_u32()
+}
+
+/// Leaves the slider positions of a layer, such as `3,0`. Returns -1 when it has no such slice.
+@export("vein_current")
+pub fn vein_current(h: u64, layer: u32) -> i32 {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return -1 }
+    defer { std.hot.box_put<State>(h, move s) }
+    let .Some(index) = s.viewer.current(layer.to_u64()) else { return -1 }
+    let text = ""
+    for i in 0..index.len() {
+        if i > 0 { text.push(",") }
+        text.push_u64(index[i])
+    }
+    s.outbox = bytes_of(text)
+    s.outbox.len().to_i32()
+}
+
+@export("vein_resize")
+pub fn vein_resize(h: u64, wide: f64, high: f64, ratio: f64) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.resize(wide, high, ratio)
+}
+
+@export("vein_reset")
+pub fn vein_reset(h: u64) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.reset()
+}
+
+@export("vein_pan")
+pub fn vein_pan(h: u64, dx: f64, dy: f64) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.pan(dx, dy)
+}
+
+@export("vein_zoom")
+pub fn vein_zoom(h: u64, x: f64, y: f64, by: f64) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.zoom_at(x, y, by)
+}
+
+/// Moves the pointer; `inside` is 0 when it left the canvas.
+@export("vein_point")
+pub fn vein_point(h: u64, x: f64, y: f64, inside: u32) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.point(if inside != 0 && x.is_finite() && y.is_finite() { .Some((x, y)) } else { .None })
+}
+
+@export("vein_axis")
+pub fn vein_axis(h: u64, axis: u32, to: f64) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.move_axis(axis.to_u64(), to)
+}
+
+@export("vein_step")
+pub fn vein_step(h: u64, by: i32) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.step(by)
+}
+
+@export("vein_focus")
+pub fn vein_focus(h: u64, by: i32) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.shift_focus(by)
+}
+
+@export("vein_play")
+pub fn vein_play(h: u64, axis: u32) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.play(axis.to_u64())
+}
+
+@export("vein_select")
+pub fn vein_select(h: u64, layer: u32) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.select(layer.to_u64())
+}
+
+/// Changes a number of a layer. `what`: 0 visible, 1 opacity, 2 gamma, 3 low limit,
+/// 4 high limit, 5 linear interpolation.
+@export("vein_set")
+pub fn vein_set(h: u64, layer: u32, what: u32, x: f64) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    let setting: vein.core.Setting = match what {
+        0 => .Visible,
+        1 => .Opacity,
+        2 => .Gamma,
+        3 => .Low,
+        4 => .High,
+        5 => .Linear,
+        _ => return,
+    }
+    s.viewer.set(layer.to_u64(), setting, x)
+}
+
+/// Changes a name of a layer. `what`: 0 colormap, 1 blending.
+@export("vein_name")
+pub fn vein_name(h: u64, layer: u32, what: u32, name: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    let text = std.bytes.to_str(name) catch { _ => return }
+    if what == 0 { s.viewer.set_colormap(layer.to_u64(), text) } else { s.viewer.set_blending(layer.to_u64(), text) }
+}
+
+/// Reports a data range from the server; `apply` not 0 makes it the contrast limits.
+@export("vein_range")
+pub fn vein_range(h: u64, layer: u32, lo: f64, hi: f64, apply: u32) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.set_range(layer.to_u64(), vein.core.Window { lo, hi }, apply != 0)
+}
+
+/// Ends a tile request: `ok` not 0 when its pixels are on the GPU.
+@export("vein_loaded")
+pub fn vein_loaded(h: u64, id: u32, ok: u32) {
+    let .Some(s) = std.hot.try_box_take<State>(h) else { return }
+    defer { std.hot.box_put<State>(h, move s) }
+    s.viewer.loaded(id.to_u64(), ok != 0)
+}

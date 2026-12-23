@@ -1,0 +1,138 @@
+/// The HTTP side: the viewer's static files, and an API that hands out image tiles.
+namespace vein.server
+
+priv const ROUTE_INDEX: u32 = 1
+priv const ROUTE_APP: u32 = 2
+priv const ROUTE_STYLE: u32 = 3
+priv const ROUTE_WASM: u32 = 4
+priv const ROUTE_META: u32 = 5
+priv const ROUTE_TILE: u32 = 6
+priv const ROUTE_RANGE: u32 = 7
+
+/// Requests that may wait for a worker before the server answers 503.
+priv const QUEUE: u64 = 256
+/// The largest tile is 512 by 512 pixels of four 4-byte samples.
+priv const MAX_RESPONSE: u64 = 8 << 20
+
+/// Everything a request handler reads.
+pub struct Site { pub meta: str, pub token: str }
+
+priv layer Pages: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/", ROUTE_INDEX, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/app.js", ROUTE_APP, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/style.css", ROUTE_STYLE, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/vein.wasm", ROUTE_WASM, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/api/meta", ROUTE_META, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/api/tile/{layer}/{level}/{ty}/{tx}", ROUTE_TILE, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/api/range/{layer}", ROUTE_RANGE, http.BodyPlan.Worker {})?
+    }
+
+    /// The viewer itself is not secret, so its files need no token.
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let r = match meta.route_id {
+            ROUTE_INDEX => http.Response.text(200, vein.assets.INDEX.clone()).with_content_type("text/html; charset=utf-8")
+                .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+                .with_header("Referrer-Policy", "no-referrer"),
+            ROUTE_APP => http.Response.text(200, vein.assets.APP.clone()).with_content_type("text/javascript; charset=utf-8"),
+            ROUTE_STYLE => http.Response.text(200, vein.assets.STYLE.clone()).with_content_type("text/css; charset=utf-8"),
+            ROUTE_WASM => http.Response.bytes(200, vein.assets.WASM.to_vec()).with_content_type("application/wasm"),
+            _ => http.Response.status(meta.match_status),
+        }
+        http.Outcome.Reply(r.with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff"))
+    }
+}
+
+priv layer Api(lib: vein.Library, site: Site): http.WorkerHandler needs { std.sys.Fs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !authorized(req, site.token) { return http.Outcome.Reply(http.Response.status(401)) }
+        let r = try { answer(lib, site, meta.route_id, req)? } catch {
+            vein.Bad { message } => http.Response.text(422, message),
+        }
+        http.Outcome.Reply(r.with_header("X-Content-Type-Options", "nosniff"))
+    }
+}
+
+priv fn authorized(req: http.Request, token: str) -> bool {
+    if req.bearer() is .Some(given) { std.crypto.ct_eq(given, token) } else { false }
+}
+
+priv fn answer(lib: vein.Library, site: Site, route: u32, req: http.Request) -> http.Response
+    needs { std.sys.Fs } fails { vein.Bad }
+{
+    if route == ROUTE_META {
+        return http.Response.text(200, site.meta.clone()).with_content_type("application/json").with_header("Cache-Control", "no-store")
+    }
+    let layer = number(req.param(0))?
+    let index = position(req)?
+    if route == ROUTE_RANGE {
+        let (lo, hi): (f64, f64) = if index is .Some(at) {
+            let found = lib.plane_range(layer, at)?
+            if found is .Some((a, b)) { vein.widen(a, b) } else { (0.0, 1.0) }
+        } else {
+            if layer >= lib.layers.len() { fail vein.Bad { message: "no such layer" } }
+            lib.first_range(layer)?
+        }
+        return http.Response.json(200, vein.core.Window { lo, hi }).with_header("Cache-Control", "no-store")
+    }
+    let tile = lib.tile(layer, number(req.param(1))?, index ?? [], number(req.param(2))?, number(req.param(3))?)?
+    http.Response.bytes(200, move tile.bytes).with_header("Cache-Control", "private, max-age=86400, immutable")
+}
+
+priv fn number(text: Option<str>) -> u64 fails { vein.Bad } {
+    let given = text ?? ""
+    let n = std.num.parse_u64(given) ?? fail vein.Bad { message: "expected a number, got '$given'" }
+    if n > 1u64 << 40 { fail vein.Bad { message: "$n is out of range" } }
+    n
+}
+
+/// The `i=3,0` query parameter: a position on every slider axis.
+priv fn position(req: http.Request) -> Option<Vec<u64>> fails { vein.Bad } {
+    let query = std.bytes.to_str(req.query()) catch { _ => fail vein.Bad { message: "the query is not UTF-8" } }
+    for part in query.split("&") {
+        if part.starts_with("i=") { return .Some(numbers(part.replace("i=", ""))?) }
+    }
+    .None
+}
+
+priv fn numbers(text: str) -> Vec<u64> fails { vein.Bad } {
+    let out: Vec<u64> = []
+    if text.len() == 0 { return move out }
+    for n in text.split(",") { out.push(number(.Some(n.clone()))?) }
+    move out
+}
+
+/// The threads that read and decode image data.
+pub fn open_pool(workers: u64) -> http.WorkerPool needs { std.tasks.Tasks } fails { vein.Bad } {
+    let config = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: QUEUE }, workers, max_response_bytes: MAX_RESPONSE,
+    }
+    http.WorkerPool.new(config) catch { _ => fail vein.Bad { message: "could not start $workers workers" } }
+}
+
+/// Serves until the process is stopped.
+pub fn run(move srv: http.BoundServer, pool: http.WorkerPool, lib: vein.Library, site: Site)
+    needs { std.sys.Host, std.tasks.Tasks } fails { vein.Bad }
+{
+    let fault: str = provide { http.SseHub.None, Api(lib, site) } {
+        scope {
+            let tasks = fork { pool.run() }
+            defer pool.close()
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Pages, http.Ticker.None, http.PipeLane.None } {
+                    try {
+                        srv.run()?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => kind.message(),
+                        _ => "two routes conflict",
+                    }
+                }
+            }
+            pool.close()
+            tasks.join_ok()
+            ended
+        }
+    }
+    if fault.len() > 0 { fail vein.Bad { message: "the server stopped: $fault" } }
+}

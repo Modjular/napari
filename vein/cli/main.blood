@@ -1,0 +1,162 @@
+/// `vein`: look at images on a remote machine from a browser on yours.
+namespace vein
+
+priv const DEFAULT_PORT: u16 = 8421
+/// Ports tried after the default one before the system picks.
+priv const PORT_TRIES: u16 = 20
+
+@derive(cli.Command)
+priv enum Cmd {
+    @cli.Command(help: "Open images and serve the viewer")
+    Show {
+        @cli.Command(positional: true, help: "TIFF, zarr, PNG, JPEG, GIF, BMP or WebP; several open as layers", value_name: "PATH")
+        paths: Vec<str>,
+        @cli.Command(last_wins: true, value_name: "PORT", help: "port to listen on (default: the first free one from 8421)")
+        port: Option<u16>,
+        @cli.Command(last_wins: true, default: "127.0.0.1", value_name: "ADDR", help: "IPv4 address to listen on; 0.0.0.0 exposes the images to the network")
+        host: str,
+        @cli.Command(last_wins: true, value_name: "AXIS", help: "show this axis as one layer per channel; negative counts from the end")
+        channel_axis: Option<i64>,
+        @cli.Command(last_wins: true, default: "1024", value_name: "MB", help: "memory for decoded chunks")
+        cache: u64,
+    },
+    @cli.Command(help: "Print what is in an image and exit")
+    Info {
+        @cli.Command(positional: true, help: "Images to describe", value_name: "PATH")
+        paths: Vec<str>,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let args: Cmd = try { cli.try_parse_env_as<Cmd>("vein", "")? } catch { u => return cli.report(u) }
+        try {
+            match args {
+                .Show { paths, port, host, channel_axis, cache } => show(paths, port, host, channel_axis, cache)?,
+                .Info { paths } => info(paths)?,
+            }
+            0
+        } catch {
+            Bad { message } => {
+                std.sys.Stdio.eprintln("vein: $message")
+                1
+            },
+        }
+    }
+}
+
+priv fn info(paths: [str]) needs { std.sys.Host } fails { Bad } {
+    if paths.len() == 0 { fail bad("name at least one image") }
+    for path in paths {
+        let s = open_source(path)?
+        let text = summary(s)
+        for i in 0..s.levels.len() {
+            let l = s.levels[i]
+            let kind = match l.backing { .Zarr { .. } => "zarr", .Tiff { .. } => "tiff", .Raw { .. } => "memory", .Half => "computed" }
+            text.push("  level $i: ${dims(l.shape)} $kind")
+            if l.chunk.len() > 0 { text.push(", chunks ${dims(l.chunk)}") }
+            text.push("\n")
+        }
+        for note in s.notes { text.push("  note: $note\n") }
+        std.sys.Stdio.write_out(text) catch { _ => return }
+    }
+}
+
+priv fn dims(shape: [u64]) -> str {
+    let out = ""
+    for i in 0..shape.len() {
+        if i > 0 { out.push(" × ") }
+        out.push_u64(shape[i])
+    }
+    move out
+}
+
+/// `name: 3 × 512 × 512 uint16 (c, y, x)`.
+priv fn summary(s: Source) -> str {
+    let axes = ""
+    for a in s.axes { axes.push("$a, ") }
+    let color = if s.comps > 1 { ", rgb" } else { "" }
+    "${s.name}: ${dims(s.levels[0].shape)} ${s.sample.name()} (${axes}y, x$color)\n"
+}
+
+priv fn show(paths: [str], port: Option<u16>, host: str, split: Option<i64>, cache_mb: u64)
+    needs { std.sys.Host, std.tasks.Tasks } fails { Bad }
+{
+    if paths.len() == 0 { fail bad("name at least one image, as in: vein show myimage.tif") }
+    let addr = parse_ipv4(host) ?? fail bad("--host $host is not an IPv4 address")
+    if cache_mb == 0 || cache_mb > 1 << 20 { fail bad("--cache must be 1 to 1048576 MB") }
+    let lib = Library.open(paths, split, cache_mb << 20)?
+    defer Library.close(move lib)
+    for s in lib.sources {
+        std.sys.Stdio.eprintln("vein: ${summary(s).trim()}")
+        for note in s.notes { std.sys.Stdio.eprintln("vein: note: $note") }
+    }
+    let site = vein.server.Site { meta: std.json.encode(lib.describe(random_hex(6)?)), token: random_hex(16)? }
+    // The reactor needs one thread and joining the workers another.
+    let threads = std.tasks.Tasks.carrier_limit()
+    let free = if threads > 3 { threads - 2 } else { 1 }
+    let pool = vein.server.open_pool(std.num.min(std.num.min(free, http.WorkerPool.max_workers()), 8))?
+    defer pool.release()
+    let (srv, handle) = bind(addr, port)?
+    defer handle.release()
+    announce(host, addr, srv.port(), site.token)
+    vein.server.run(move srv, pool, lib, site)?
+}
+
+priv fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { Bad } {
+    let raw = std.sys.Random.bytes(bytes) catch { _ => fail bad("the system has no random numbers") }
+    let out: Vec<u8> = []
+    for b in raw { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Binds the wanted port, or the first free one from the default on.
+priv fn bind(addr: u32, wanted: Option<u16>) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { Bad } {
+    let first = wanted ?? DEFAULT_PORT
+    let tries: u16 = if wanted is .Some(_) { 1 } else { PORT_TRIES }
+    for i in 0..tries {
+        let last = i + 1 == tries
+        // Port 0 lets the system pick once every nearby port is taken.
+        let port = if last && wanted is .None { 0 } else { first + i }
+        let pair = http.BoundServer.bind(http.ServerConfig { addr, port, max_conns: 256 }) catch {
+            e => {
+                if last { fail bad("could not listen on port $port: ${e.kind.message()}") }
+                continue
+            },
+        }
+        return move pair
+    }
+    fail bad("no free port")
+}
+
+priv fn parse_ipv4(text: str) -> Option<u32> {
+    let out: u32 = 0
+    let parts: u64 = 0
+    for part in (if text == "localhost" { "127.0.0.1" } else { text }).split(".") {
+        let n = std.num.parse_u64(part) ?? return .None
+        if n > 255 || part.len() > 3 { return .None }
+        out = (out << 8) | n.to_u32()
+        parts += 1
+    }
+    if parts == 4 { .Some(out) } else { .None }
+}
+
+/// Prints the address to open and, inside an SSH session, how to reach it from the other side.
+priv fn announce(host: str, addr: u32, port: u16, token: str) needs { std.sys.Host } {
+    let any = addr == 0
+    let name = if any { std.sys.Env.hostname() ?? "localhost" } else { host.clone() }
+    let text = "\n  http://$name:$port/?token=$token\n\n"
+    let loopback = addr >> 24 == 127
+    if std.sys.Env.var("SSH_CONNECTION") is .Some(link) && loopback {
+        let fields: Vec<str> = []
+        for f in link.split(" ") { fields.push(f.clone()) }
+        let server = if fields.len() >= 4 { fields[2].clone() } else { "this-server" }
+        let door = if fields.len() >= 4 && fields[3] != "22" { "-p ${fields[3]} " } else { "" }
+        let user = if std.sys.Env.var("USER") is .Some(u) { "$u@" } else { "" }
+        text.push("To open it on your own computer, first forward the port from there:\n\n")
+        text.push("  ssh -N -L $port:127.0.0.1:$port $door$user$server\n\n")
+    }
+    if !loopback { text.push("Anyone on the network who has this address and token can see the images.\n") }
+    text.push("Press Ctrl-C to stop.\n")
+    std.sys.Stdio.write_out(text) catch { _ => {} }
+}

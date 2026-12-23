@@ -1,0 +1,228 @@
+namespace vein.core
+
+priv fn level(h: u64, w: u64, f: f64, derived: bool) -> LevelMeta { LevelMeta { h, w, fy: f, fx: f, derived } }
+
+/// A layer of `side` square pixels with halved levels down to one tile.
+priv fn square(side: u64, lead: Vec<u64>, stored: bool) -> LayerMeta {
+    let axes: Vec<str> = []
+    for i in 0..lead.len() { axes.push("a$i") }
+    let levels: Vec<LevelMeta> = [level(side, side, 1.0, false)]
+    let n = side
+    let f: f64 = 1.0
+    while n > TILE {
+        n = (n + 1) / 2
+        f *= 2.0
+        levels.push(level(n, n, f, !stored))
+    }
+    LayerMeta {
+        name: "x", dtype: "uint8", comps: 1, axes, lead: lead.clone(), levels, scale_y: 1.0, scale_x: 1.0, origin_y: 0.0,
+        origin_x: 0.0, window: .Some(Window { lo: 0.0, hi: 255.0 }), colormap: "gray", tint: .None, blending: "translucent",
+        visible: true,
+    }
+}
+
+priv fn open(layers: Vec<LayerMeta>) -> Viewer {
+    let v = Viewer.new(Meta { title: "t", session: "s", layers: layers.clone() })
+    v.resize(1000.0, 1000.0, 1.0)
+    move v
+}
+
+/// Answers every request until the viewer rests; returns how many tiles it asked for.
+priv fn settle(mut v: Viewer, mut now: f64) -> u64 {
+    let count: u64 = 0
+    for _ in 0u64..1000 {
+        now += 16.0
+        let f = v.frame(now)
+        assert f.loads.len() <= 6
+        if f.loads.len() == 0 && !f.busy { return count }
+        for l in f.loads {
+            count += 1
+            v.loaded(l.id, true)
+        }
+    }
+    count
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-6 }
+
+test "the first view fits the image with a margin and pixel centers on whole numbers" {
+    let v = open([square(500, [], true)])
+    assert near(v.zoom, 0.95 * 1000.0 / 500.0)
+    assert near(v.center_y, 249.5)
+    assert near(v.center_x, 249.5)
+}
+
+test "zooming keeps the point under the cursor in place" {
+    let v = open([square(4096, [], true)])
+    let before = v.world(300.0, 720.0)
+    v.zoom_at(300.0, 720.0, 3.0)
+    let after = v.world(300.0, 720.0)
+    assert near(before.0, after.0)
+    assert near(before.1, after.1)
+}
+
+test "panning moves the image with the pointer" {
+    let v = open([square(500, [], true)])
+    let before = v.world(100.0, 100.0)
+    v.pan(40.0, -25.0)
+    let after = v.world(140.0, 75.0)
+    assert near(before.0, after.0)
+    assert near(before.1, after.1)
+}
+
+test "the drawn level follows the zoom" {
+    let v = open([square(4096, [], true)])
+    // Fitted, 4096 pixels cover 950, so a quarter of the resolution is closest.
+    assert v.frame(1.0).draws[0].level == 2
+    v.zoom_at(500.0, 500.0, 100.0)
+    assert v.frame(2.0).draws[0].level == 0
+}
+
+test "a small image is drawn from its full resolution" {
+    let v = open([square(800, [], false)])
+    assert v.frame(1.0).draws[0].level == 0
+}
+
+test "only visible tiles are requested, and all of them" {
+    let v = open([square(8192, [], false)])
+    v.zoom_at(500.0, 500.0, 8192.0 / 950.0)
+    let now: f64 = 0.0
+    // One screen pixel per data pixel: 1000 pixels in the middle touch 2 or 3 tiles a side.
+    let asked = settle(mut v, mut now)
+    assert asked >= 4 && asked <= 9
+    let f = v.frame(now + 16.0)
+    assert f.draws.len() == 1
+    assert f.draws[0].level == 0
+    assert !f.busy
+}
+
+test "a stored overview is requested before the rest" {
+    let v = open([square(8192, [], true)])
+    v.zoom_at(500.0, 500.0, 8.0)
+    let f = v.frame(1.0)
+    assert f.loads[0].level == 4
+}
+
+test "stacks open in the middle and the next slice loads ahead" {
+    let v = open([square(400, [9], true)])
+    assert v.axes[0].at == 4
+    let now: f64 = 0.0
+    // The slice itself and two more in the direction of travel.
+    assert settle(mut v, mut now) == 3
+    v.step(1)
+    // Already there, so nothing is missing and only the slice after next is new.
+    let f = v.frame(now + 16.0)
+    assert !f.busy
+    assert v.shown[0] == 5
+    assert f.loads.len() == 1
+    assert f.loads[0].index == [7]
+}
+
+test "the old slice stays until the new one has arrived" {
+    let v = open([square(400, [100], true)])
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    v.move_axis(0, 80.0)
+    let f = v.frame(now + 10.0)
+    assert f.busy
+    assert v.shown[0] == 49
+    v.move_axis(0, 90.0)
+    // The slice on its way is finished first, so scrubbing never starves the screen.
+    v.loaded(f.loads[0].id, true)
+    let g = v.frame(now + 20.0)
+    assert v.shown[0] == 80
+    assert g.loads[0].index == [90]
+}
+
+test "a slow slice is shown while it loads" {
+    let v = open([square(400, [100], true)])
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    v.move_axis(0, 80.0)
+    let _ = v.frame(now + 10.0)
+    let _ = v.frame(now + 1000.0)
+    assert v.shown[0] == 80
+}
+
+test "a refused tile is not asked for again" {
+    let v = open([square(400, [], true)])
+    let f = v.frame(1.0)
+    assert f.loads.len() == 1
+    v.loaded(f.loads[0].id, false)
+    let g = v.frame(2.0)
+    assert g.loads.len() == 0
+    assert !g.busy
+}
+
+test "layers with fewer axes line up from the last axis and vanish past their end" {
+    let v = open([square(400, [3, 10], true), square(400, [4], true)])
+    assert v.axes.len() == 2
+    assert v.axes[1].len == 10
+    assert v.index_of(1, [2, 3]) == .Some([3])
+    assert v.index_of(1, [2, 4]) is .None
+    assert v.index_of(0, [2, 4]) == .Some([2, 4])
+}
+
+test "layers wait for their contrast limits" {
+    let m = square(400, [], true)
+    m.dtype = "uint16"
+    m.window = .None
+    let v = open([m])
+    let f = v.frame(1.0)
+    assert f.ranges == [0]
+    assert f.draws.len() == 0
+    v.set_range(0, Window { lo: 10.0, hi: 90.0 }, false)
+    let g = v.frame(2.0)
+    assert g.ranges.len() == 0
+    assert g.draws.len() == 1
+    assert near(g.draws[0].hi, 90.0)
+}
+
+test "contrast limits never cross and stretch the slider" {
+    let v = open([square(400, [], true)])
+    v.set(0, .Low, 300.0)
+    let .Some(w) = v.layers[0].limits else { fail std.NotFound {} }
+    assert near(w.lo, 300.0) && near(w.hi, 300.0)
+    assert near(v.layers[0].range.hi, 300.0)
+}
+
+test "many layers never plan more tiles than their textures hold" {
+    let many: Vec<LayerMeta> = []
+    for _ in 0u64..40 {
+        let m = square(16384, [], true)
+        m.dtype = "float32"
+        many.push(move m)
+    }
+    let v = open(many)
+    v.resize(3840.0, 2160.0, 1.0)
+    // A plan that does not fit would evict its own tiles and stay busy.
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    assert !v.frame(now + 16.0).busy
+}
+
+test "the probe names the pixel and finds its tile" {
+    let v = open([square(1024, [5], true)])
+    v.zoom_at(500.0, 500.0, 1.0 / (0.95 * 1000.0 / 1024.0))
+    let now: f64 = 0.0
+    let _ = settle(mut v, mut now)
+    // At 100% the window shows pixels 12 to 1012.
+    v.point(.Some((600.5, 10.5)))
+    let .Some(p) = v.frame(now + 16.0).probe else { fail std.NotFound {} }
+    assert p.label == "x [2, 22, 612]"
+    assert p.slot is .Some(_)
+    assert p.y == 22 && p.x == 100 && p.w == 512
+    assert !p.mean
+}
+
+test "every colormap has 256 opaque colors" {
+    for name in colormap_names() {
+        let c = colormap(name)
+        assert c.len() == 1024
+        assert c[3] == 255 && c[1023] == 255
+    }
+    let gray = colormap("gray")
+    for i in 0u64..256 { assert gray[i * 4].to_u64() == i }
+    let v = colormap("viridis")
+    assert v[0] == 68 && v[1] == 1 && v[2] == 84
+}

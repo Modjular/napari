@@ -1,0 +1,82 @@
+namespace vein.core
+
+/// Entries per side of one page table. A view never spans this many tiles of the level it shows.
+pub const TABLE: u64 = 64
+
+/// Position of a tile in one layer.
+@derive(Copy, Eq, Hash, Show)
+pub struct Spot { pub slice: u64, pub level: u64, pub ty: u64, pub tx: u64 }
+
+@derive(Copy, Eq)
+pub enum Fill { Empty, Loading, Ready }
+
+/// One place in a layer's texture array.
+@derive(Copy)
+priv struct Slot { spot: Spot, fill: Fill, used: u64 }
+
+/// Which tiles a layer has on the GPU, and where.
+pub struct Residents {
+    priv slots: Vec<Slot>,
+    priv at: Map<Spot, u64>,
+    /// Tiles the server refused. They count as loaded so the rest of the view still shows.
+    priv failed: Set<Spot>,
+}
+
+pub fn Residents.new(slots: u64) -> Residents {
+    let none = Slot { spot: Spot { slice: 0, level: 0, ty: 0, tx: 0 }, fill: .Empty, used: 0 }
+    Residents { slots: Vec.filled<Slot>(slots, none), at: Map.new(), failed: Set.new() }
+}
+
+pub fn Residents.capacity(r: Residents) -> u64 { r.slots.len() }
+
+/// The slot of a tile whose pixels are on the GPU.
+pub fn Residents.ready(r: Residents, spot: Spot) -> Option<u64> {
+    let k = r.at.get(spot) ?? return .None
+    if r.slots[k].fill == .Ready { .Some(k) } else { .None }
+}
+
+/// Whether nothing more will come for this tile: it is loaded or it failed.
+pub fn Residents.settled(r: Residents, spot: Spot) -> bool { r.ready(spot) is .Some(_) || r.failed.contains(spot) }
+
+pub fn Residents.wanted(r: Residents, spot: Spot) -> bool { !r.at.contains(spot) && !r.failed.contains(spot) }
+
+/// Marks a tile as needed at time `now`, which protects it from eviction for that frame.
+pub fn Residents.touch(mut r: Residents, spot: Spot, now: u64) {
+    let k = r.at.get(spot) ?? return
+    r.slots[k].used = now
+}
+
+/// Reserves the least recently used slot for `spot`. Refuses when every slot is loading or was
+/// used at time `now`.
+pub fn Residents.reserve(mut r: Residents, spot: Spot, now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let oldest = std.u64.MAX
+    for k in 0..r.slots.len() {
+        let s = r.slots[k]
+        if s.fill == .Empty {
+            best = .Some(k)
+            break
+        }
+        if s.fill == .Ready && s.used < now && s.used < oldest {
+            oldest = s.used
+            best = .Some(k)
+        }
+    }
+    let k = best ?? return .None
+    if r.slots[k].fill != .Empty { let _ = r.at.remove(r.slots[k].spot) }
+    r.slots[k] = Slot { spot, fill: .Loading, used: now }
+    let _ = r.at.insert(spot, k)
+    .Some(k)
+}
+
+/// Ends the load of slot `k`: its pixels arrived, or the server refused the tile.
+pub fn Residents.finish(mut r: Residents, k: u64, ok: bool) {
+    if r.slots[k].fill != .Loading { return }
+    if ok {
+        r.slots[k].fill = .Ready
+        return
+    }
+    let _ = r.at.remove(r.slots[k].spot)
+    let _ = r.failed.insert(r.slots[k].spot)
+    r.slots[k].fill = .Empty
+}

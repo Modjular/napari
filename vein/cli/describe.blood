@@ -1,0 +1,59 @@
+namespace vein
+
+/// Describes every layer for the viewer, with the colors napari would give them.
+pub fn Library.describe(lib: Library, session: str) -> vein.core.Meta {
+    let layers: Vec<vein.core.LayerMeta> = []
+    for l in lib.layers { layers.push(describe_layer(lib.sources[l.source], l.channel)) }
+    let title = if lib.sources.len() == 1 { lib.sources[0].name.clone() } else { "${lib.sources.len()} images" }
+    vein.core.Meta { title, session: session.clone(), layers }
+}
+
+priv fn describe_layer(s: Source, channel: Option<u64>) -> vein.core.LayerMeta {
+    let y = s.axes.len()
+    let axes: Vec<str> = []
+    let lead: Vec<u64> = []
+    let count: u64 = 1
+    for i in 0..y {
+        if s.channel_axis is .Some(c) && c == i {
+            count = s.levels[0].shape[i]
+            continue
+        }
+        axes.push(s.axes[i].clone())
+        lead.push(s.levels[0].shape[i])
+    }
+    let levels: Vec<vein.core.LevelMeta> = []
+    for l in s.levels {
+        levels.push(vein.core.LevelMeta { h: l.shape[y], w: l.shape[y + 1], fy: l.fy, fx: l.fx, derived: l.backing is .Half })
+    }
+    let name = s.name.clone()
+    let colormap: str = "gray"
+    let tint: Option<u32> = .None
+    let window: Option<vein.core.Window> = .None
+    let visible = true
+    if channel is .Some(c) {
+        colormap = channel_colormap(c, count)
+        let label = ""
+        if c < s.channels.len() {
+            label = s.channels[c].label.clone()
+            visible = s.channels[c].active
+            tint = s.channels[c].color
+            if s.channels[c].window is .Some((lo, hi)) { window = .Some(vein.core.Window { lo, hi }) }
+        }
+        if label.len() == 0 { label = "channel $c" }
+        name = "$label · ${s.name}"
+    }
+    // Bytes always open at their full range, so nothing has to be read first.
+    if window is .None && s.sample == .U8 { window = .Some(vein.core.Window { lo: 0.0, hi: 255.0 }) }
+    vein.core.LayerMeta {
+        name, dtype: s.sample.wire().name(), comps: s.comps, axes, lead, levels,
+        scale_y: s.scale.0, scale_x: s.scale.1, origin_y: s.translate.0, origin_x: s.translate.1,
+        window, colormap, tint, blending: if channel is .Some(_) { "additive" } else { "translucent" }, visible,
+    }
+}
+
+/// napari's choice of colormap for channel `i` of `count`.
+priv fn channel_colormap(i: u64, count: u64) -> str {
+    if count == 1 { return "gray" }
+    if count == 2 { return if i == 0 { "magenta" } else { "green" } }
+    match i % 6 { 0 => "cyan", 1 => "yellow", 2 => "magenta", 3 => "red", 4 => "green", _ => "blue" }
+}

@@ -1,0 +1,43 @@
+namespace vein
+
+test "sixteen bit predictors, byte order and widening are lossless" {
+    let b: Vec<u8> = [1, 2, 3, 4]
+    swap_items(mut b, 2)
+    assert b == [2, 1, 4, 3]
+    // float16 1.5 becomes float32 1.5.
+    assert to_wire([0x00, 0x3e], .F16) == [0x00, 0x00, 0xc0, 0x3f]
+    assert to_wire([0, 7, 1], .Bool) == [0, 1, 1]
+}
+
+test "halving averages and repeats odd edges" {
+    let out = Vec.zeroed_u8(4)
+    halve([10, 20, 30, 30, 40, 50, 60, 60, 70], 3, 3, 1, .U8, mut out, 0, 2)
+    // (10 + 20 + 30 + 40 + 2) / 4, then column 2 twice, then row 2 twice.
+    assert out == [25, 40, 60, 70]
+}
+
+test "halving keeps the sign of small integers" {
+    let out = Vec.zeroed_u8(1)
+    halve([0xfc, 0xfc, 0xfc, 0xfc], 2, 2, 1, .I8, mut out, 0, 1)
+    assert out == [0xfc]
+}
+
+test "level factors ignore rounding of odd sizes" {
+    assert factor(1001, 501) == 2.0
+    assert factor(1001, 500) == 2.0
+    assert factor(1000, 1000) == 1.0
+    assert factor(1000, 400) == 2.5
+}
+
+test "IPv4 addresses" {
+    assert parse_ipv4("127.0.0.1") == .Some(0x7f000001)
+    assert parse_ipv4("localhost") == .Some(0x7f000001)
+    assert parse_ipv4("0.0.0.0") == .Some(0)
+    for wrong in ["", "1.2.3", "1.2.3.4.5", "256.0.0.1", "a.b.c.d", "::1"] { assert parse_ipv4(wrong) is .None }
+}
+
+test "constant data gets a usable range" {
+    assert widen(5.0, 5.0) == (0.0, 5.0)
+    assert widen(-3.0, -3.0) == (-3.0, 1.0)
+    assert widen(2.0, 1.0) == (0.0, 1.0)
+}

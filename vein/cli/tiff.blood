@@ -1,0 +1,646 @@
+/// TIFF and BigTIFF: strips and tiles, page stacks, ImageJ, OME and tifffile axis metadata, and
+/// pyramids kept in SubIFDs or in reduced-size pages.
+namespace vein.tiff
+
+priv const READ_AHEAD: u64 = 4096
+priv const MAX_PAGES: u64 = 1_000_000
+priv const MAX_BLOCK_BYTES: u64 = 1u64 << 31
+/// Thin strips are read together until a chunk is at least this many rows tall.
+priv const STRIP_ROWS: u64 = 256
+
+priv const RGB: u64 = 2
+priv const YCBCR: u64 = 6
+
+/// One image file directory, reduced to what decoding needs.
+pub struct Page {
+    pub w: u64,
+    pub h: u64,
+    pub sample: vein.Sample,
+    /// Samples per pixel.
+    pub samples: u64,
+    priv bits: u64,
+    priv compression: u64,
+    priv photometric: u64,
+    /// Each sample has its own strips or tiles.
+    priv planar: bool,
+    priv predictor: u64,
+    priv tiled: bool,
+    priv block_w: u64,
+    priv block_h: u64,
+    priv offsets: Vec<u64>,
+    priv counts: Vec<u64>,
+    priv reduced: bool,
+    priv tables: Vec<u8>,
+    priv children: Vec<u64>,
+}
+
+/// One resolution level: its pages in C order of the leading axes.
+pub struct Level {
+    pub path: str,
+    pub pages: Vec<Page>,
+    pub rgb: bool,
+    priv big_endian: bool,
+}
+
+pub struct Image {
+    /// Names and lengths of the axes in front of Y and X.
+    pub axes: Vec<str>,
+    pub lead: Vec<u64>,
+    pub levels: Vec<Level>,
+    pub notes: Vec<str>,
+}
+
+priv fn bad(message: str) -> vein.Bad { vein.Bad { message: message.clone() } }
+
+// ── Reading directories ─────────────────────────────────────────────────────────────────────
+
+/// A read-ahead window over the file, so walking a long chain of directories stays cheap.
+priv struct Cursor {
+    size: u64,
+    at: u64,
+    bytes: Vec<u8>,
+    big_endian: bool,
+    big: bool,
+}
+
+/// Makes `len` bytes at `at` available and returns their offset in `c.bytes`.
+priv fn Cursor.need(mut c: Cursor, fd: std.os.Fd, at: u64, len: u64) -> u64 needs { std.sys.Fs } fails { vein.Bad } {
+    if at > c.size || len > c.size - at { fail bad("the TIFF file is truncated") }
+    if at >= c.at && at + len <= c.at + c.bytes.len() { return at - c.at }
+    let want = std.num.min(std.num.max(len, READ_AHEAD), c.size - at)
+    c.bytes = std.sys.Fs.read_exact_at(fd, at, want) catch { e => fail vein.Bad.of_io(e, "TIFF") }
+    c.at = at
+    0
+}
+
+priv fn Cursor.uint(mut c: Cursor, fd: std.os.Fd, at: u64, width: u64) -> u64 needs { std.sys.Fs } fails { vein.Bad } {
+    let k = c.need(fd, at, width)?
+    let v: u64 = 0
+    for i in 0..width {
+        let b = c.bytes[if c.big_endian { k + i } else { k + width - 1 - i }]
+        v = (v << 8) | b.to_u64()
+    }
+    v
+}
+
+@derive(Copy)
+priv struct Field { kind: u64, count: u64, at: u64 }
+
+priv fn kind_size(kind: u64) -> u64 {
+    match kind {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 | 13 => 4,
+        5 | 10 | 12 | 16 | 17 | 18 => 8,
+        _ => 0,
+    }
+}
+
+priv fn Cursor.ints(mut c: Cursor, fd: std.os.Fd, f: Field) -> Vec<u64> needs { std.sys.Fs } fails { vein.Bad } {
+    let width = kind_size(f.kind)
+    if width == 0 { return [] }
+    if f.count > c.size / width { fail bad("the TIFF file is truncated") }
+    let out = Vec<u64>.with_capacity(f.count)
+    let _ = c.need(fd, f.at, f.count * width)?
+    for i in 0..f.count { out.push(c.uint(fd, f.at + i * width, width)?) }
+    move out
+}
+
+priv fn Cursor.first(mut c: Cursor, fd: std.os.Fd, f: Field) -> u64 needs { std.sys.Fs } fails { vein.Bad } {
+    let width = kind_size(f.kind)
+    if width == 0 || f.count == 0 { return 0 }
+    c.uint(fd, f.at, width)?
+}
+
+/// A parsed directory, the description it carries and where the next one starts.
+priv struct Parsed { page: Page, text: str, next: u64 }
+
+priv fn parse_page(mut c: Cursor, fd: std.os.Fd, at: u64) -> Parsed needs { std.sys.Fs } fails { vein.Bad } {
+    let (head, entry, slot): (u64, u64, u64) = if c.big { (8, 20, 8) } else { (2, 12, 4) }
+    let count = c.uint(fd, at, head)?
+    if count > 4096 { fail bad("corrupt TIFF directory") }
+    let _ = c.need(fd, at, head + count * entry + slot)?
+    let p = Page {
+        w: 0, h: 0, sample: .U8, samples: 1, bits: 1, compression: 1, photometric: 1, planar: false, predictor: 1,
+        tiled: false, block_w: 0, block_h: 0, offsets: [], counts: [], reduced: false, tables: [], children: [],
+    }
+    let text = ""
+    let format: u64 = 1
+    let rows: u64 = 0
+    for i in 0..count {
+        let e = at + head + i * entry
+        let tag = c.uint(fd, e, 2)?
+        let kind = c.uint(fd, e + 2, 2)?
+        let n = c.uint(fd, e + 4, slot)?
+        let value = e + 4 + slot
+        let inline = kind_size(kind) * std.num.min(n, 16) <= slot && n <= slot
+        let f = Field { kind, count: n, at: if inline { value } else { c.uint(fd, value, slot)? } }
+        match tag {
+            254 => p.reduced = c.first(fd, f)? & 1 == 1,
+            256 => p.w = c.first(fd, f)?,
+            257 => p.h = c.first(fd, f)?,
+            258 => p.bits = c.first(fd, f)?,
+            259 => p.compression = c.first(fd, f)?,
+            262 => p.photometric = c.first(fd, f)?,
+            270 => {
+                if text.len() == 0 && n <= c.size {
+                    let k = c.need(fd, f.at, n)?
+                    text = std.text.from_utf8_lossy(c.bytes.view_of()[k..k + n])
+                }
+            },
+            273 | 324 => p.offsets = c.ints(fd, f)?,
+            277 => p.samples = c.first(fd, f)?,
+            278 => rows = c.first(fd, f)?,
+            279 | 325 => p.counts = c.ints(fd, f)?,
+            284 => p.planar = c.first(fd, f)? == 2,
+            317 => p.predictor = c.first(fd, f)?,
+            322 => {
+                p.block_w = c.first(fd, f)?
+                p.tiled = true
+            },
+            323 => p.block_h = c.first(fd, f)?,
+            330 => p.children = c.ints(fd, f)?,
+            339 => format = c.first(fd, f)?,
+            347 => {
+                if n > c.size { fail bad("the TIFF file is truncated") }
+                let k = c.need(fd, f.at, n)?
+                p.tables = c.bytes.view_of()[k..k + n].to_vec()
+            },
+            _ => {},
+        }
+    }
+    let next = c.uint(fd, at + head + count * entry, slot)?
+    if p.w == 0 || p.h == 0 { fail bad("a TIFF page has no size") }
+    p.sample = match (format, p.bits) {
+        (_, 1) => vein.Sample.Bool,
+        (2, 8) => .I8,
+        (2, 16) => .I16,
+        (2, 32) => .I32,
+        (2, 64) => .I64,
+        (3, 16) => .F16,
+        (3, 32) => .F32,
+        (3, 64) => .F64,
+        (_, 8) => .U8,
+        (_, 16) => .U16,
+        (_, 32) => .U32,
+        (_, 64) => .U64,
+        _ => fail bad("${p.bits}-bit TIFF samples are not supported"),
+    }
+    if !p.tiled {
+        p.block_w = p.w
+        p.block_h = if rows == 0 || rows > p.h { p.h } else { rows }
+    }
+    if p.block_w == 0 || p.block_h == 0 || p.samples == 0 || p.samples > 65535 { fail bad("corrupt TIFF layout") }
+    let blocks = across(p) * down(p) * if p.planar { p.samples } else { 1 }
+    if p.offsets.len() < blocks { fail bad("a TIFF page is missing strips or tiles") }
+    if p.counts.len() < blocks {
+        // Old writers leave the byte counts out when nothing is compressed.
+        if p.compression != 1 { fail bad("a TIFF page is missing strip sizes") }
+        p.counts = Vec.filled<u64>(blocks, block_size(p))
+    }
+    if p.compression == 1 && !p.tiled { split_strips(mut p) }
+    if vein.product([p.block_w, p.block_h, p.samples, 8])? > MAX_BLOCK_BYTES * 8 { fail bad("a TIFF strip or tile is too large") }
+    Parsed { page: move p, text, next }
+}
+
+/// Cuts tall uncompressed strips, often the whole page in one, into strips of `STRIP_ROWS` rows.
+priv fn split_strips(mut p: Page) {
+    if p.block_h <= STRIP_ROWS { return }
+    let row = row_size(p)
+    let old = p.block_h
+    let offsets: Vec<u64> = []
+    let counts: Vec<u64> = []
+    for k in 0..p.offsets.len() {
+        let start = k % down(p) * old
+        let rows = std.num.min(old, p.h - start)
+        let y: u64 = 0
+        // Only a whole number of short strips keeps every row on the new grid.
+        if old % STRIP_ROWS != 0 && down(p) > 1 { return }
+        while y < rows {
+            let part = std.num.min(STRIP_ROWS, rows - y)
+            offsets.push(p.offsets[k] + y * row)
+            counts.push(if p.counts[k] == 0 { 0 } else { part * row })
+            y += part
+        }
+    }
+    p.offsets = move offsets
+    p.counts = move counts
+    p.block_h = STRIP_ROWS
+}
+
+priv fn across(p: Page) -> u64 { (p.w + p.block_w - 1) / p.block_w }
+priv fn down(p: Page) -> u64 { (p.h + p.block_h - 1) / p.block_h }
+
+/// Samples per pixel inside one strip or tile.
+priv fn block_samples(p: Page) -> u64 { if p.planar { 1 } else { p.samples } }
+priv fn row_size(p: Page) -> u64 { (p.block_w * block_samples(p) * p.bits + 7) / 8 }
+priv fn block_size(p: Page) -> u64 { row_size(p) * p.block_h }
+
+// ── Opening ─────────────────────────────────────────────────────────────────────────────────
+
+/// Whether `head` starts a TIFF or BigTIFF file.
+pub fn is_tiff(head: [u8]) -> bool {
+    head.starts_with(b"II\x2a\x00") || head.starts_with(b"MM\x00\x2a")
+        || head.starts_with(b"II\x2b\x00") || head.starts_with(b"MM\x00\x2b")
+}
+
+pub fn open(path: str) -> Image needs { std.sys.Fs } fails { vein.Bad } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail vein.Bad.of_io(e, path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { e => fail vein.Bad.of_io(e, path) }
+    let c = Cursor { size, at: 0, bytes: [], big_endian: false, big: false }
+    let k = c.need(fd, 0, 8)?
+    if !is_tiff(c.bytes) { fail bad("$path is not a TIFF file") }
+    c.big_endian = c.bytes[k] == 'M'
+    c.big = c.uint(fd, 2, 2)? == 43
+    let at = if c.big { c.uint(fd, 8, 8)? } else { c.uint(fd, 4, 4)? }
+    let pages: Vec<Page> = []
+    let text = ""
+    // Directories must not point back into the chain.
+    let seen: Set<u64> = Set.new()
+    while at != 0 {
+        if pages.len() >= MAX_PAGES || !seen.insert(at) { fail bad("$path: the TIFF directory chain loops") }
+        let Parsed { page, text: found, next } = parse_page(mut c, fd, at)?
+        if pages.len() == 0 { text = move found }
+        pages.push(move page)
+        at = next
+    }
+    if pages.len() == 0 { fail bad("$path has no pages") }
+    let notes: Vec<str> = []
+    let nested = nested_levels(mut c, fd, pages)?
+    let levels = arrange_levels(path, c.big_endian, move pages, move nested, mut notes)
+    expand_imagej(mut levels[0], text, size)
+    let (axes, lead) = arrange_axes(text, levels[0], mut notes)
+    // Metadata may describe fewer planes than the file holds.
+    let planes: u64 = 1
+    for n in lead { planes *= n }
+    for l in mut levels { l.pages.truncate(planes) }
+    Image { axes, lead, levels, notes }
+}
+
+/// Levels stored in SubIFDs: `out[k]` is level `k + 1` with one page for each main page.
+priv fn nested_levels(mut c: Cursor, fd: std.os.Fd, pages: Vec<Page>) -> Vec<Vec<Page>> needs { std.sys.Fs } fails { vein.Bad } {
+    let depth = pages[0].children.len()
+    for p in pages { depth = std.num.min(depth, p.children.len()) }
+    let out: Vec<Vec<Page>> = []
+    for k in 0..depth {
+        let level: Vec<Page> = []
+        for p in pages {
+            let Parsed { page, .. } = parse_page(mut c, fd, p.children[k])?
+            level.push(move page)
+        }
+        out.push(move level)
+    }
+    move out
+}
+
+priv fn alike(a: Page, b: Page) -> bool { a.sample == b.sample && a.samples == b.samples && a.planar == b.planar }
+
+/// `b` is a smaller copy of `a`: same samples and about the same aspect ratio.
+priv fn shrinks(a: Page, b: Page) -> bool {
+    if !alike(a, b) || b.w >= a.w || b.h >= a.h { return false }
+    let fx = a.w.to_f64() / b.w.to_f64()
+    let fy = a.h.to_f64() / b.h.to_f64()
+    std.f64.abs(fx / fy - 1.0) < 0.05 + 2.0 / std.num.min(b.w, b.h).to_f64()
+}
+
+priv fn is_rgb(p: Page) -> bool {
+    p.samples >= 3 && p.samples <= 4 && (p.photometric == RGB || p.photometric == YCBCR || !p.planar)
+}
+
+priv fn arrange_levels(
+    path: str, big_endian: bool, move pages: Vec<Page>, move nested: Vec<Vec<Page>>, mut notes: Vec<str>,
+) -> Vec<Level> {
+    let rgb = is_rgb(pages[0])
+    let main: Vec<Page> = []
+    let smaller: Vec<Page> = []
+    let skipped: u64 = 0
+    for p in move pages {
+        if main.len() == 0 || (alike(main[0], p) && p.w == main[0].w && p.h == main[0].h && !p.reduced) {
+            main.push(move p)
+        } else {
+            let last = if smaller.len() > 0 { shrinks(smaller[smaller.len() - 1], p) } else { shrinks(main[0], p) }
+            if last && (p.reduced || (main[0].tiled && p.tiled)) { smaller.push(move p) } else { skipped += 1 }
+        }
+    }
+    let levels: Vec<Level> = [Level { path: path.clone(), pages: move main, rgb, big_endian }]
+    // One page and its shrinking copies form a pyramid; copies of a stack cannot be told apart.
+    if levels[0].pages.len() == 1 {
+        for p in move smaller { levels.push(Level { path: path.clone(), pages: [move p], rgb, big_endian }) }
+    } else {
+        skipped += smaller.len()
+    }
+    if levels.len() == 1 {
+        for level in move nested {
+            let k = levels.len() - 1
+            if shrinks(levels[k].pages[0], level[0]) { levels.push(Level { path: path.clone(), pages: move level, rgb, big_endian }) }
+        }
+    }
+    if skipped > 0 { notes.push("$path: skipped $skipped pages whose size or type differs from the first") }
+    move levels
+}
+
+/// ImageJ writes stacks over 4 GiB as one directory followed by every plane back to back.
+priv fn expand_imagej(mut l: Level, text: str, size: u64) {
+    if !text.starts_with("ImageJ=") || l.pages.len() != 1 || l.pages[0].compression != 1 || l.pages[0].tiled { return }
+    let count = imagej_count(text, "images")
+    let plane = l.pages[0].w * l.pages[0].h * l.pages[0].samples * l.pages[0].sample.size()
+    let start = l.pages[0].offsets[0]
+    if count < 2 || count > MAX_PAGES || start > size || count * plane > size - start { return }
+    for i in 1..count {
+        let p = l.pages[0].clone()
+        for at in mut p.offsets { at += i * plane }
+        l.pages.push(move p)
+    }
+}
+
+/// The value of `key=N` in an ImageJ description, or 1.
+priv fn imagej_count(text: str, key: str) -> u64 {
+    for line in text.split("\n") {
+        if line.starts_with(key) && line.len() > key.len() && line.byte(key.len()) == '=' {
+            return std.num.parse_u64(line[key.len() + 1..line.len()].trim()) ?? 1
+        }
+    }
+    1
+}
+
+/// Names the axes in front of Y and X from whichever metadata accounts for the pages.
+priv fn arrange_axes(text: str, level: Level, mut notes: Vec<str>) -> (Vec<str>, Vec<u64>) {
+    let pages = level.pages.len()
+    let names: Vec<str> = []
+    let sizes: Vec<u64> = []
+    if text.starts_with("ImageJ=") {
+        names = ["t", "z", "c"]
+        sizes = [imagej_count(text, "frames"), imagej_count(text, "slices"), imagej_count(text, "channels")]
+    } else if text.contains("<OME") {
+        ome_axes(text, mut names, mut sizes, mut notes)
+    } else if text.starts_with("{") {
+        shaped_axes(text, level.pages[0], mut names, mut sizes)
+    }
+    let planes: u64 = 1
+    for n in sizes { planes = planes.checked_mul(n) ?? 0 }
+    if sizes.len() == 0 || planes == 0 || planes > pages || (planes < pages && !text.contains("<OME")) {
+        if text.contains("<OME") && planes > pages { notes.push("${level.path}: OME metadata lists $planes planes but the file holds $pages") }
+        names = ["i"]
+        sizes = [pages]
+    }
+    let axes: Vec<str> = []
+    let lead: Vec<u64> = []
+    for i in 0..sizes.len() {
+        if sizes[i] > 1 {
+            axes.push(names[i].clone())
+            lead.push(sizes[i])
+        }
+    }
+    if level.pages[0].samples > 1 && !level.rgb {
+        axes.push("s")
+        lead.push(level.pages[0].samples)
+    }
+    (axes, lead)
+}
+
+priv fn ome_axes(text: str, mut names: Vec<str>, mut sizes: Vec<u64>, mut notes: Vec<str>) {
+    let s = xml.Scanner.new()
+    s.push(text)
+    s.finish()
+    let images: u64 = 0
+    let inside = false
+    let order = ""
+    let (z, c, t): (u64, u64, u64) = (1, 1, 1)
+    loop {
+        let step = s.next() catch { _ => break }
+        let .Token { token } = step else { break }
+        if !(token.kind is .StartTag | .EmptyTag) { continue }
+        if token.named(s.buffer(), "Pixels") {
+            images += 1
+            inside = images == 1
+            if inside {
+                order = attr(s, token, "DimensionOrder")
+                z = std.num.parse_u64(attr(s, token, "SizeZ")) ?? 1
+                c = std.num.parse_u64(attr(s, token, "SizeC")) ?? 1
+                t = std.num.parse_u64(attr(s, token, "SizeT")) ?? 1
+            }
+        } else if inside && token.named(s.buffer(), "Channel") {
+            let per = std.num.parse_u64(attr(s, token, "SamplesPerPixel")) ?? 1
+            if per > 1 && c % per == 0 { c = c / per }
+            inside = false
+        }
+    }
+    if images > 1 { notes.push("showing the first of $images images in the OME-TIFF") }
+    if order.len() != 5 { return }
+    // The fastest axis comes first in DimensionOrder and last here.
+    for i in 0u64..3 {
+        let axis = order.byte(4 - i)
+        names.push(if axis == 'Z' { "z" } else if axis == 'C' { "c" } else { "t" })
+        sizes.push(if axis == 'Z' { z } else if axis == 'C' { c } else { t })
+    }
+}
+
+priv fn attr(s: xml.Scanner, token: xml.Token, name: str) -> str {
+    if token.attr(s.buffer(), name) is .Some(a) { a.value(s.buffer()) } else { "" }
+}
+
+/// tifffile records the array shape as `{"shape": [..]}`.
+priv fn shaped_axes(text: str, page: Page, mut names: Vec<str>, mut sizes: Vec<u64>) {
+    let meta = std.json.Value.parse(text.replace("\0", "")) catch { _ => return }
+    let .Some(shape) = meta.get_view("shape") else { return }
+    let tail: u64 = if page.samples > 1 { 3 } else { 2 }
+    if shape.len() < tail { return }
+    let labels = if meta.get_view("axes") is .Some(x) { x.as_str() ?? "" } else { "" }
+    for i in 0..shape.len() - tail {
+        let n = if shape.at_view(i) is .Some(x) { x.as_u64() ?? 0 } else { 0u64 }
+        names.push(if labels.len() == shape.len() { labels[i..i + 1].clone() } else { "$i" })
+        sizes.push(n)
+    }
+}
+
+// ── Chunks ──────────────────────────────────────────────────────────────────────────────────
+
+/// Strips read together as one chunk; always one for tiles.
+priv fn strips(p: Page) -> u64 { if p.tiled { 1 } else { std.num.max(STRIP_ROWS / p.block_h, 1) } }
+
+/// The chunk shape for the axes of `l`: the leading axes, Y, X and, for RGB, the samples.
+pub fn Level.chunk(l: Level, lead: u64) -> Vec<u64> {
+    let p = l.pages[0]
+    let out = Vec.filled<u64>(lead, 1)
+    if p.samples > 1 && !l.rgb && !p.planar { out[lead - 1] = p.samples }
+    out.push(p.block_h * strips(p))
+    out.push(p.block_w)
+    if l.rgb { out.push(p.samples) }
+    move out
+}
+
+/// Decodes the chunk at row `cy`, column `cx` of page `page`. `plane` picks the sample when each
+/// one is stored apart. Rows and columns past the image edge are zero.
+pub fn read_chunk(l: Level, page: u64, plane: u64, cy: u64, cx: u64) -> Vec<u8> needs { std.sys.Fs } fails { vein.Bad } {
+    let p = l.pages[page]
+    if p.block_w != l.pages[0].block_w || p.block_h != l.pages[0].block_h {
+        fail bad("${l.path}: page $page is cut into different tiles than the first page")
+    }
+    let fd = std.sys.Fs.open(l.path, .Read) catch { e => fail vein.Bad.of_io(e, l.path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let item = p.sample.size()
+    let group = strips(p)
+    let per_plane = across(p) * down(p)
+    let whole = p.block_w * p.block_h * group * item
+    if p.planar && l.rgb {
+        // Three planes become one interleaved chunk.
+        let out = Vec.zeroed_u8(whole * p.samples)
+        for s in 0..p.samples {
+            let part = read_blocks(l, p, fd, s * per_plane, cy * group, cx, group)?
+            interleave(part, s, p.samples, item, mut out)
+        }
+        return move out
+    }
+    let first = if p.planar { plane * per_plane } else { 0 }
+    let bytes = read_blocks(l, p, fd, first, cy * group, cx, group)?
+    if l.rgb || p.planar || p.samples == 1 { return move bytes }
+    let order = [1u64, 2, 0]
+    vein.zarr.untranspose(bytes, [p.samples, p.block_h * group, p.block_w], order, item)
+}
+
+/// Writes `part` into every `count`-th item of `out`, starting at item `s`.
+priv fn interleave(part: [u8], s: u64, count: u64, item: u64, mut out: [u8]) {
+    let to = s * item
+    let from: u64 = 0
+    while from < part.len() {
+        for b in 0..item { out[to + b] = part[from + b] }
+        from += item
+        to += count * item
+    }
+}
+
+/// `group` vertically adjacent blocks starting at block row `row`, decoded into one buffer.
+priv fn read_blocks(l: Level, p: Page, fd: std.os.Fd, first: u64, row: u64, col: u64, group: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { vein.Bad }
+{
+    let size = p.block_w * p.block_h * block_samples(p) * p.sample.size()
+    if group == 1 { return read_block(l, p, fd, first, row, col)? }
+    let out = Vec.zeroed_u8(size * group)
+    for g in 0..group {
+        if row + g >= down(p) { break }
+        let one = read_block(l, p, fd, first, row + g, col)?
+        out.copy_from_slice(g * size, one, 0, size)
+    }
+    move out
+}
+
+priv fn read_block(l: Level, p: Page, fd: std.os.Fd, first: u64, row: u64, col: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { vein.Bad }
+{
+    let full = p.block_w * p.block_h * block_samples(p) * p.sample.size()
+    let k = first + row * across(p) + col
+    // A zero-length block is how sparse files say "all zeros".
+    if row >= down(p) || col >= across(p) || p.counts[k] == 0 { return Vec.zeroed_u8(full) }
+    let packed = block_size(p)
+    if p.compression == 1 && p.counts[k] > packed { packed = p.counts[k] }
+    let stored = std.sys.Fs.read_exact_at(fd, p.offsets[k], p.counts[k]) catch { e => fail vein.Bad.of_io(e, l.path) }
+    let bytes: Vec<u8> = match p.compression {
+        1 => move stored,
+        5 => vein.codec.lzw(stored, packed)?,
+        7 => return jpeg(p, stored, full)?,
+        8 | 32946 => vein.codec.zlib(stored, packed)?,
+        32773 => vein.codec.packbits(stored, packed),
+        50000 => vein.codec.zstd(stored, packed)?,
+        n => fail bad("${l.path}: TIFF compression $n is not supported"),
+    }
+    // The last strip of a page may be short.
+    bytes.resize_u8(block_size(p), 0)
+    if p.bits == 1 { return unpack_bits(p, bytes) }
+    let item = p.sample.size()
+    if p.predictor == 3 {
+        undo_float_predictor(p, mut bytes)
+        return move bytes
+    }
+    if l.big_endian { vein.swap_items(mut bytes, item) }
+    if p.predictor == 2 { undo_predictor(p, mut bytes) }
+    move bytes
+}
+
+priv fn unpack_bits(p: Page, src: [u8]) -> Vec<u8> {
+    let n = p.block_w * block_samples(p)
+    let row = row_size(p)
+    let out = Vec.zeroed_u8(n * p.block_h)
+    for y in 0..p.block_h {
+        for x in 0..n { out[y * n + x] = (src[y * row + x / 8] >> (7 - x % 8).to_u8()) & 1 }
+    }
+    move out
+}
+
+/// Horizontal differencing: each sample was stored minus the one to its left.
+@overflow(wrap)
+priv fn undo_predictor(p: Page, mut b: Vec<u8>) {
+    let n = p.block_w * block_samples(p)
+    let step = block_samples(p)
+    let item = p.sample.size()
+    for y in 0..p.block_h {
+        let row = y * n * item
+        for x in step..n {
+            let at = row + x * item
+            let left = row + (x - step) * item
+            match item {
+                1 => b[at] = b[at] + b[left],
+                2 => {
+                    let v = std.bytes.load_u16_le(b, at) + std.bytes.load_u16_le(b, left)
+                    b.put_u16_le(at, v)
+                },
+                4 => {
+                    let v = std.bytes.load_u32_le(b, at) + std.bytes.load_u32_le(b, left)
+                    b.put_u32_le(at, v)
+                },
+                _ => {
+                    let v = std.bytes.load_u64_le(b, at) + std.bytes.load_u64_le(b, left)
+                    b.put_u64_le(at, v)
+                },
+            }
+        }
+    }
+}
+
+/// The floating point predictor: bytes were differenced after splitting each row into planes,
+/// most significant byte first.
+@overflow(wrap)
+priv fn undo_float_predictor(p: Page, mut b: Vec<u8>) {
+    let n = p.block_w * block_samples(p)
+    let step = block_samples(p)
+    let item = p.sample.size()
+    let row = Vec.zeroed_u8(n * item)
+    for y in 0..p.block_h {
+        let at = y * n * item
+        row.copy_from_slice(0, b, at, n * item)
+        for i in step..n * item { row[i] = row[i] + row[i - step] }
+        for x in 0..n {
+            for k in 0..item { b[at + x * item + k] = row[(item - 1 - k) * n + x] }
+        }
+    }
+}
+
+/// Decodes a JPEG strip or tile, whose tables usually live in the directory instead.
+priv fn jpeg(p: Page, data: [u8], full: u64) -> Vec<u8> fails { vein.Bad } {
+    if p.sample != .U8 { fail bad("only 8-bit JPEG compression is supported in TIFF files") }
+    if data.len() < 4 { fail bad("corrupt JPEG data in a TIFF file") }
+    let whole = Vec<u8>.with_capacity(p.tables.len() + data.len() + 16)
+    for b in b"\xff\xd8" { whole.push(b) }
+    if block_samples(p) == 3 && p.photometric != YCBCR {
+        // An Adobe marker with transform 0 tells the decoder these samples are already RGB.
+        for b in b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00" { whole.push(b) }
+    }
+    if p.tables.len() > 4 {
+        for b in p.tables.view_of()[2..p.tables.len() - 2] { whole.push(b) }
+    }
+    for b in data[2..] { whole.push(b) }
+    let pic = image.jpeg_decode(whole, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }, 8) catch {
+        _ => fail bad("corrupt or unsupported JPEG data in a TIFF file"),
+    }
+    let n = block_samples(p)
+    let out = Vec.zeroed_u8(full)
+    if n != 1 && n != 3 { fail bad("JPEG TIFF tiles with $n samples are not supported") }
+    for y in 0..std.num.min(pic.h.to_u64(), p.block_h) {
+        for x in 0..std.num.min(pic.w.to_u64(), p.block_w) {
+            let from = (y * pic.w.to_u64() + x) * 4
+            let to = (y * p.block_w + x) * n
+            for k in 0..n { out[to + k] = pic.pixels[from + k] }
+        }
+    }
+    move out
+}

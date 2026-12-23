@@ -1,0 +1,7 @@
+/// The browser half of vein: `vein.core.Viewer` behind a small WebAssembly ABI.
+Package {
+    name: "vein.web"
+    caps: []
+    deps: [Dep { name: "vein.core" }]
+    ffi: Ffi { symbols: ["vein_*"] }
+}

@@ -1,0 +1,5 @@
+/// The parts of vein that need no host: pixel types, colormaps and the viewer model.
+Package {
+    name: "vein.core"
+    caps: []
+}

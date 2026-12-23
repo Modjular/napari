@@ -1,0 +1,279 @@
+/// Decompressors for image chunks that Blood's own packages do not cover: Blosc 1 (with all its
+/// inner codecs), TIFF LZW and PackBits, plus thin adapters over the ones they do.
+namespace vein.codec
+
+priv fn bad(message: str) -> vein.Bad { vein.Bad { message: message.clone() } }
+
+/// Zstandard, limited to `max_out` decoded bytes.
+pub fn zstd(src: [u8], max_out: u64) -> Vec<u8> fails { vein.Bad } {
+    std.compress.zstd.decompress(src, max_out) catch { _ => fail bad("corrupt zstd data") }
+}
+
+/// Gzip, limited to `max_out` decoded bytes.
+pub fn gzip(src: [u8], max_out: u64) -> Vec<u8> fails { vein.Bad } {
+    std.compress.gzip.decompress(src, max_out) catch { _ => fail bad("corrupt gzip data") }
+}
+
+/// A zlib stream, limited to `max_out` decoded bytes.
+pub fn zlib(src: [u8], max_out: u64) -> Vec<u8> fails { vein.Bad } {
+    let options = std.compress.deflate.Options { max_out, size_hint: max_out }
+    std.compress.deflate.inflate_zlib(src, options) catch { _ => fail bad("corrupt zlib data") }
+}
+
+/// The numcodecs LZ4 layout: a little-endian `u32` decoded size, then one LZ4 block.
+pub fn lz4_sized(src: [u8], max_out: u64) -> Vec<u8> fails { vein.Bad } {
+    if src.len() < 4 { fail bad("corrupt lz4 data") }
+    let size = std.bytes.load_u32_le(src, 0).to_u64()
+    if size > max_out { fail bad("lz4 chunk is larger than its array says") }
+    let out = Vec.zeroed_u8(size)
+    let got = lz4.decompress_block_slice(src[4..], mut out[0..size]) catch { _ => fail bad("corrupt lz4 data") }
+    if got != size { fail bad("lz4 chunk is shorter than its header says") }
+    move out
+}
+
+/// TIFF PackBits (compression 32773). Stops once `size` bytes are out; a short stream leaves zeros.
+pub fn packbits(src: [u8], size: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(size)
+    let at: u64 = 0
+    let to: u64 = 0
+    while at < src.len() && to < size {
+        let n = src[at].to_u64()
+        at += 1
+        if n < 128 {
+            let run = std.num.min(n + 1, std.num.min(size - to, src.len() - at))
+            out.copy_from_slice(to, src, at, run)
+            at += n + 1
+            to += run
+        } else if n > 128 && at < src.len() {
+            let run = std.num.min(257 - n, size - to)
+            for i in to..to + run { out[i] = src[at] }
+            at += 1
+            to += run
+        }
+    }
+    move out
+}
+
+priv const LZW_CLEAR: u32 = 256
+priv const LZW_END: u32 = 257
+
+/// TIFF LZW (compression 5): codes packed from the high bit, widening one code early.
+pub fn lzw(src: [u8], size: u64) -> Vec<u8> fails { vein.Bad } {
+    let out = Vec.zeroed_u8(size)
+    // Every table entry is a run of earlier output, so entries are (start, length) pairs.
+    let starts: [u32; 4096] = [0u32; 4096]
+    let lens: [u32; 4096] = [0u32; 4096]
+    let next: u64 = 258
+    let width: u32 = 9
+    let bits: u64 = 0
+    let have: u32 = 0
+    let at: u64 = 0
+    let to: u64 = 0
+    let prev_at: u64 = 0
+    let prev_len: u64 = 0
+    while to < size {
+        while have < width && at < src.len() {
+            bits = ((bits << 8) | src[at].to_u64()) & 0xffff_ffff
+            have += 8
+            at += 1
+        }
+        if have < width { break }
+        have -= width
+        let code = ((bits >> have) & ((1u64 << width) - 1)).to_u32()
+        if code == LZW_END { break }
+        if code == LZW_CLEAR {
+            next = 258
+            width = 9
+            prev_len = 0
+            continue
+        }
+        let start = to
+        let len: u64 = 1
+        if code < 256 {
+            out[to] = code.to_u8()
+        } else {
+            let slot = code.to_u64()
+            let from: u64 = 0
+            if slot < next {
+                from = starts[slot].to_u64()
+                len = lens[slot].to_u64()
+            } else if slot == next && prev_len > 0 {
+                from = prev_at
+                len = prev_len + 1
+            } else {
+                fail bad("corrupt LZW data")
+            }
+            len = std.num.min(len, size - to)
+            // The source may run into the bytes being written, so copy forward one at a time.
+            for i in 0..len { out[to + i] = out[from + i] }
+        }
+        to += len
+        if prev_len > 0 && next < 4096 {
+            starts[next] = prev_at.to_u32()
+            lens[next] = (prev_len + 1).to_u32()
+            next += 1
+            if next + 1 >= (1u64 << width) && width < 12 { width += 1 }
+        }
+        prev_at = start
+        prev_len = len
+    }
+    move out
+}
+
+priv const BLOSC_HEADER: u64 = 16
+priv const BLOSC_SHUFFLE: u8 = 1
+priv const BLOSC_RAW: u8 = 2
+priv const BLOSC_BITSHUFFLE: u8 = 4
+priv const BLOSC_NO_SPLIT: u8 = 16
+
+/// A Blosc 1 buffer, refused when it claims more than `max_out` decoded bytes.
+pub fn blosc(src: [u8], max_out: u64) -> Vec<u8> fails { vein.Bad } {
+    if src.len() < BLOSC_HEADER { fail bad("blosc chunk is shorter than its header") }
+    let flags = src[2]
+    let item = std.num.max(src[3].to_u64(), 1)
+    let size = std.bytes.load_u32_le(src, 4).to_u64()
+    let block_size = std.bytes.load_u32_le(src, 8).to_u64()
+    if size > max_out { fail bad("blosc chunk is larger than its array says") }
+    if size == 0 { return [] }
+    if flags & BLOSC_RAW != 0 {
+        if src.len() - BLOSC_HEADER < size { fail bad("truncated blosc chunk") }
+        return src[BLOSC_HEADER..BLOSC_HEADER + size].to_vec()
+    }
+    if block_size == 0 || block_size > size { fail bad("corrupt blosc block size") }
+    let blocks = (size + block_size - 1) / block_size
+    if src.len() < BLOSC_HEADER + blocks * 4 { fail bad("truncated blosc chunk") }
+    let out = Vec.zeroed_u8(size)
+    let scratch = Vec.zeroed_u8(block_size)
+    for b in 0..blocks {
+        let from = b * block_size
+        let len = std.num.min(block_size, size - from)
+        let at = std.bytes.load_u32_le(src, BLOSC_HEADER + b * 4).to_u64()
+        let split = flags & BLOSC_NO_SPLIT == 0 && item <= 16 && block_size / item >= 128 && len == block_size
+        let streams = if split { item } else { 1 }
+        let part = len / streams
+        for s in 0..streams {
+            if at + 4 > src.len() { fail bad("truncated blosc chunk") }
+            let packed = std.bytes.load_u32_le(src, at).to_u64()
+            at += 4
+            if packed > src.len() - at { fail bad("truncated blosc chunk") }
+            let data = src[at..at + packed]
+            at += packed
+            if packed == part {
+                scratch.copy_from_slice(s * part, data, 0, part)
+            } else {
+                blosc_stream(flags >> 5, data, mut scratch[s * part..(s + 1) * part])?
+            }
+        }
+        let whole = scratch.view_of()[0..len]
+        if flags & BLOSC_SHUFFLE != 0 && item > 1 {
+            unshuffle(whole, item, mut out[from..from + len])
+        } else if flags & BLOSC_BITSHUFFLE != 0 && (len / item) % 8 == 0 {
+            unbitshuffle(whole, item, mut out[from..from + len])
+        } else {
+            out.copy_from_slice(from, whole, 0, len)
+        }
+    }
+    move out
+}
+
+priv fn blosc_stream(codec: u8, data: [u8], mut dst: [u8]) fails { vein.Bad } {
+    let want = dst.len()
+    let got: u64 = match codec {
+        0 => blosclz(data, mut dst)?,
+        1 => lz4.decompress_block_slice(data, mut dst) catch { _ => fail bad("corrupt lz4 data in a blosc chunk") },
+        2 => snappy.decompress_slice(data, mut dst) catch { _ => fail bad("corrupt snappy data in a blosc chunk") },
+        3 | 4 => {
+            let plain = if codec == 3 { zlib(data, want)? } else { zstd(data, want)? }
+            if plain.len() != want { fail bad("corrupt blosc block") }
+            for i in 0..want { dst[i] = plain[i] }
+            want
+        },
+        _ => fail bad("unknown codec in a blosc chunk"),
+    }
+    if got != want { fail bad("corrupt blosc block") }
+}
+
+/// BloscLZ, the FastLZ descendant that is Blosc's default inner codec.
+priv fn blosclz(src: [u8], mut dst: [u8]) -> u64 fails { vein.Bad } {
+    if src.len() == 0 { return 0 }
+    let at: u64 = 1
+    let to: u64 = 0
+    let ctrl = (src[0] & 31).to_u64()
+    loop {
+        if ctrl >= 32 {
+            let len = (ctrl >> 5) - 1
+            let dist = (ctrl & 31) << 8
+            if len == 6 {
+                loop {
+                    if at >= src.len() { fail bad("corrupt blosclz data") }
+                    let more = src[at].to_u64()
+                    at += 1
+                    len += more
+                    if more != 255 { break }
+                }
+            }
+            if at >= src.len() { fail bad("corrupt blosclz data") }
+            let low = src[at].to_u64()
+            at += 1
+            if low == 255 && dist == 31 << 8 {
+                if at + 2 > src.len() { fail bad("corrupt blosclz data") }
+                dist = (src[at].to_u64() << 8) + src[at + 1].to_u64() + 8191
+                at += 2
+            } else {
+                dist += low
+            }
+            dist += 1
+            len += 3
+            if dist > to || len > dst.len() - to { fail bad("corrupt blosclz data") }
+            for i in to..to + len { dst[i] = dst[i - dist] }
+            to += len
+        } else {
+            let len = ctrl + 1
+            if len > src.len() - at || len > dst.len() - to { fail bad("corrupt blosclz data") }
+            for i in 0..len { dst[to + i] = src[at + i] }
+            at += len
+            to += len
+        }
+        if at >= src.len() { break }
+        ctrl = src[at].to_u64()
+        at += 1
+    }
+    to
+}
+
+/// Undoes a byte shuffle: byte `b` of every item was stored together. A tail shorter than one
+/// item was stored as is.
+pub fn unshuffle(src: [u8], item: u64, mut dst: [u8]) {
+    let count = src.len() / item
+    for b in 0..item {
+        let plane = src[b * count..(b + 1) * count]
+        let to = b
+        for i in 0..count {
+            dst[to] = plane[i]
+            to += item
+        }
+    }
+    for i in count * item..src.len() { dst[i] = src[i] }
+}
+
+/// Undoes a bit shuffle over a multiple of eight items: bit `k` of byte `b` of every item was
+/// stored together, least significant bit first.
+priv fn unbitshuffle(src: [u8], item: u64, mut dst: [u8]) {
+    let count = src.len() / item
+    let row = count / 8
+    for b in 0..item {
+        for g in 0..row {
+            // Gather one byte from each of the eight bit planes, then transpose the 8x8 bits.
+            let x: u64 = 0
+            for k in 0u64..8 { x |= src[(b * 8 + k) * row + g].to_u64() << (k * 8) }
+            let t = (x ^ (x >> 7)) & 0x00aa_00aa_00aa_00aa
+            x = x ^ t ^ (t << 7)
+            t = (x ^ (x >> 14)) & 0x0000_cccc_0000_cccc
+            x = x ^ t ^ (t << 14)
+            t = (x ^ (x >> 28)) & 0x0000_0000_f0f0_f0f0
+            x = x ^ t ^ (t << 28)
+            for k in 0u64..8 { dst[(g * 8 + k) * item + b] = ((x >> (k * 8)) & 255).to_u8() }
+        }
+    }
+    for i in count * item..src.len() { dst[i] = src[i] }
+}

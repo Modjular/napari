@@ -1,0 +1,31 @@
+namespace vein.codec
+
+test "PackBits runs, literals and no-ops" {
+    assert packbits([0xfe, 0xaa, 0x02, 0x80, 0x00, 0x2a, 0x80, 0xff, 0x22], 8) == [0xaa, 0xaa, 0xaa, 0x80, 0x00, 0x2a, 0x22, 0x22]
+}
+
+test "PackBits stops at the end of either side" {
+    assert packbits([0x05, 1, 2], 6).len() <= 6
+    assert packbits([0x81, 9], 4) == [9, 9, 9, 9]
+}
+
+test "damaged streams fail instead of trapping" {
+    let noise: Vec<u8> = []
+    for i in 0u64..400 { noise.push(((i * 73 + i * i * 31) % 256).to_u8()) }
+    for start in 0u64..64 {
+        let part: [u8] = noise.view_of()[start * 5..start * 5 + 80]
+        let _ = try lzw(part, 1000)
+        let _ = try zlib(part, 1000)
+        let _ = try gzip(part, 1000)
+        let _ = try zstd(part, 1000)
+        let _ = try lz4_sized(part, 1000)
+        let _ = try blosc(part, 1000)
+        let _ = packbits(part, 1000)
+    }
+}
+
+test "unshuffle regroups bytes and keeps the tail" {
+    let out = Vec.zeroed_u8(7)
+    unshuffle([1, 3, 5, 2, 4, 6, 9], 2, mut out)
+    assert out == [1, 2, 3, 4, 5, 6, 9]
+}

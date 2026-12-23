@@ -1,0 +1,698 @@
+/// The viewer model: camera, dimension sliders, layer settings and the plan of which tiles to
+/// load and draw. It knows nothing about browsers; [[Viewer.frame]] says what to do next.
+namespace vein.core
+
+/// Requests in flight at once. Browsers open six connections to one server.
+priv const FLIGHTS: u64 = 6
+/// Texture memory all layers share.
+priv const GPU_BYTES: u64 = 384u64 << 20
+priv const MIN_SLOTS: u64 = 24
+/// Every WebGL2 device allows arrays this deep.
+priv const MAX_SLOTS: u64 = 256
+/// How far a level may be magnified before the next finer one is used. The square root of two
+/// picks the closest level.
+priv const MAGNIFY: f64 = 1.42
+/// After this long a slice is shown while it still loads.
+priv const PATIENCE_MS: f64 = 400.0
+priv const PLAY_MS: f64 = 100.0
+
+pub struct Layer {
+    pub meta: LayerMeta,
+    pub visible: bool,
+    pub opacity: f64,
+    pub gamma: f64,
+    /// Unknown until the file or the server names them; the layer stays hidden so long.
+    pub limits: Option<Window>,
+    /// The ends of the contrast slider.
+    pub range: Window,
+    pub colormap: str,
+    pub blending: str,
+    pub linear: bool,
+    priv tiles: Residents,
+    /// Every tile of every slice has a slot, so nothing is ever evicted.
+    priv roomy: bool,
+    priv table: Vec<u8>,
+    /// Changes whenever the colormap does.
+    priv lut: u64,
+    priv asked: bool,
+}
+
+pub struct Axis { pub name: str, pub len: u64, pub at: u64 }
+
+@derive(Copy)
+priv struct Flight { id: u64, layer: u64, slot: u64 }
+
+pub struct Viewer {
+    pub title: str,
+    pub layers: Vec<Layer>,
+    pub axes: Vec<Axis>,
+    /// The axis the arrow keys step through.
+    pub focus: u64,
+    pub selected: u64,
+    pub center_y: f64,
+    pub center_x: f64,
+    /// Screen pixels (CSS) per world unit.
+    pub zoom: f64,
+    /// Canvas size in device pixels, and device pixels per CSS pixel.
+    priv wide: f64,
+    priv high: f64,
+    priv ratio: f64,
+    /// Nobody moved the camera yet, so it follows the window size.
+    priv home: bool,
+    priv hover: Option<(f64, f64)>,
+    /// Slider positions on screen, and those still loading.
+    priv shown: Vec<u64>,
+    priv loading: Option<Vec<u64>>,
+    priv since: f64,
+    priv blank: bool,
+    priv flights: Vec<Flight>,
+    priv next_id: u64,
+    priv time: u64,
+    priv playing: Option<u64>,
+    priv stepped: f64,
+    /// The last step taken, to load the slice that probably comes next.
+    priv heading: (u64, i64),
+    priv changed: bool,
+}
+
+// ── What a frame tells the page ─────────────────────────────────────────────────────────────
+
+/// One layer to draw, bottom first. Positions are in pixels of `level`; the tile corner `base`
+/// is kept apart so 32-bit shader arithmetic stays exact in large images.
+@derive(std.Json)
+pub struct Draw {
+    pub layer: u64,
+    pub level: u64,
+    pub base_y: i64,
+    pub base_x: i64,
+    pub off_y: f64,
+    pub off_x: f64,
+    /// Level pixels per device pixel.
+    pub step_y: f64,
+    pub step_x: f64,
+    pub lo: f64,
+    pub hi: f64,
+    pub gamma: f64,
+    pub opacity: f64,
+    pub blending: str,
+    pub linear: bool,
+    pub lut: u64,
+    /// The page table differs from the previous frame's.
+    pub table: bool,
+}
+
+/// A tile to fetch into slot `slot` of the layer's texture array.
+@derive(std.Json)
+pub struct Load { pub id: u64, pub layer: u64, pub slot: u64, pub level: u64, pub ty: u64, pub tx: u64, pub index: Vec<u64> }
+
+/// The pixel under the pointer: a label, and where its value is stored if it is loaded.
+@derive(std.Json)
+pub struct Probe {
+    pub label: str,
+    pub layer: u64,
+    pub slot: Option<u64>,
+    pub y: u64,
+    pub x: u64,
+    pub w: u64,
+    /// The value is an average of several pixels.
+    pub mean: bool,
+}
+
+@derive(std.Json)
+pub struct Frame {
+    pub draws: Vec<Draw>,
+    pub loads: Vec<Load>,
+    /// Layers whose data range is needed.
+    pub ranges: Vec<u64>,
+    pub probe: Option<Probe>,
+    /// Tiles of the current view are still missing.
+    pub busy: bool,
+    /// Another frame is needed even if nothing happens.
+    pub again: bool,
+    /// [[Viewer.panel]] would return something new.
+    pub changed: bool,
+}
+
+/// Everything the side panel and the sliders show.
+@derive(std.Json)
+pub struct Panel {
+    pub title: str,
+    pub selected: u64,
+    pub focus: u64,
+    pub playing: Option<u64>,
+    /// Screen pixels (CSS) per data pixel of the selected layer.
+    pub zoom: f64,
+    pub axes: Vec<PanelAxis>,
+    pub layers: Vec<PanelLayer>,
+    pub colormaps: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct PanelAxis { pub name: str, pub len: u64, pub at: u64 }
+
+@derive(std.Json)
+pub struct PanelLayer {
+    pub name: str,
+    pub about: str,
+    pub rgb: bool,
+    pub visible: bool,
+    pub opacity: f64,
+    pub gamma: f64,
+    pub limits: Option<Window>,
+    pub range: Window,
+    pub colormap: str,
+    pub blending: str,
+    pub linear: bool,
+    pub slots: u64,
+}
+
+// ── Construction ────────────────────────────────────────────────────────────────────────────
+
+pub fn Viewer.new(move meta: Meta) -> Viewer {
+    let count = std.num.max(meta.layers.len(), 1)
+    let axes: Vec<Axis> = []
+    for l in meta.layers {
+        // Like numpy, axes line up from the last one back.
+        while axes.len() < l.axes.len() {
+            axes.insert(0, Axis { name: l.axes[l.axes.len() - axes.len() - 1].clone(), len: 1, at: 0 }) catch { _ => break }
+        }
+        let skip = axes.len() - l.axes.len()
+        for i in 0..l.lead.len() { axes[skip + i].len = std.num.max(axes[skip + i].len, l.lead[i]) }
+    }
+    let layers: Vec<Layer> = []
+    for l in move meta.layers {
+        let kind = Dtype.parse(l.dtype) ?? Dtype.F32
+        let slot = TILE * TILE * l.comps * kind.size()
+        let all = tiles_of(l)
+        let slots = std.num.min(std.num.max(GPU_BYTES / count / slot, MIN_SLOTS), std.num.min(all, MAX_SLOTS))
+        let whole = kind.range() ?? (0.0, 1.0)
+        layers.push(Layer {
+            visible: l.visible, opacity: 1.0, gamma: 1.0, limits: l.window,
+            range: l.window ?? Window { lo: whole.0, hi: whole.1 },
+            colormap: if l.tint is .Some(_) { "custom" } else { l.colormap.clone() },
+            blending: l.blending.clone(), linear: false, tiles: Residents.new(slots), roomy: slots == all,
+            table: Vec.zeroed_u8(TABLE * TABLE * 2 * l.levels.len()), lut: 1, asked: kind == .U8, meta: move l,
+        })
+    }
+    let last = if axes.len() > 0 { axes.len() - 1 } else { 0 }
+    let v = Viewer {
+        title: meta.title.clone(), layers, axes, focus: last, selected: count - 1, center_y: 0.0, center_x: 0.0, zoom: 1.0,
+        wide: 0.0, high: 0.0, ratio: 1.0, home: true, hover: .None, shown: [], loading: .None, since: 0.0, blank: true,
+        flights: [], next_id: 1, time: 0, playing: .None, stepped: 0.0, heading: (last, 1), changed: true,
+    }
+    // napari opens a stack at its middle slice.
+    for a in mut v.axes { a.at = (a.len - 1) / 2 }
+    v.shown = v.position()
+    move v
+}
+
+/// How many tiles all slices and levels of a layer have, at most a few thousand.
+priv fn tiles_of(l: LayerMeta) -> u64 {
+    let n: u64 = 0
+    for k in l.levels { n += ((k.h + TILE - 1) / TILE) * ((k.w + TILE - 1) / TILE) }
+    for d in l.lead { n = std.num.min(n * d, 1 << 20) }
+    n
+}
+
+priv fn Viewer.position(v: Viewer) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in v.axes { out.push(a.at) }
+    move out
+}
+
+// ── Camera ──────────────────────────────────────────────────────────────────────────────────
+
+/// World coordinates of the outer corners of a layer: top, left, bottom, right.
+priv fn Layer.bounds(l: Layer) -> (f64, f64, f64, f64) {
+    let m = l.meta
+    let top = m.origin_y - m.scale_y * 0.5
+    let left = m.origin_x - m.scale_x * 0.5
+    (top, left, top + m.levels[0].h.to_f64() * m.scale_y, left + m.levels[0].w.to_f64() * m.scale_x)
+}
+
+pub fn Viewer.resize(mut v: Viewer, wide: f64, high: f64, ratio: f64) {
+    if !(wide > 0.0 && high > 0.0 && ratio > 0.0) { return }
+    v.wide = wide
+    v.high = high
+    v.ratio = ratio
+    if v.home { v.reset() }
+}
+
+/// Fits every layer into the canvas with napari's 5% margin.
+pub fn Viewer.reset(mut v: Viewer) {
+    v.home = true
+    if v.layers.len() == 0 || v.wide == 0.0 { return }
+    let (top, left, bottom, right) = v.layers[0].bounds()
+    for l in v.layers {
+        let (a, b, c, d) = l.bounds()
+        top = std.num.min(top, a)
+        left = std.num.min(left, b)
+        bottom = std.num.max(bottom, c)
+        right = std.num.max(right, d)
+    }
+    v.center_y = (top + bottom) * 0.5
+    v.center_x = (left + right) * 0.5
+    v.zoom = 0.95 * std.num.min(v.high / (bottom - top), v.wide / (right - left)) / v.ratio
+    v.changed = true
+}
+
+/// World coordinates under a canvas position in CSS pixels.
+pub fn Viewer.world(v: Viewer, x: f64, y: f64) -> (f64, f64) {
+    (v.center_y + (y - v.high / v.ratio * 0.5) / v.zoom, v.center_x + (x - v.wide / v.ratio * 0.5) / v.zoom)
+}
+
+pub fn Viewer.pan(mut v: Viewer, dx: f64, dy: f64) {
+    if !(dx.is_finite() && dy.is_finite()) { return }
+    v.home = false
+    v.center_y -= dy / v.zoom
+    v.center_x -= dx / v.zoom
+}
+
+/// Zooms by `by`, keeping the point under (`x`, `y`) in place.
+pub fn Viewer.zoom_at(mut v: Viewer, x: f64, y: f64, by: f64) {
+    if !(by > 0.0 && by.is_finite()) || v.layers.len() == 0 || v.wide == 0.0 { return }
+    let (wy, wx) = v.world(x, y)
+    // From a speck in the middle to one data pixel across half the window.
+    let finest = std.f64.MAX
+    let widest: f64 = 0.0
+    for l in v.layers {
+        let (top, left, bottom, right) = l.bounds()
+        finest = std.num.min(finest, std.num.min(l.meta.scale_y, l.meta.scale_x))
+        widest = std.num.max(widest, std.num.max(bottom - top, right - left))
+    }
+    let side = std.num.min(v.wide, v.high) / v.ratio
+    v.zoom = std.num.min(std.num.max(v.zoom * by, side * 0.02 / widest), side * 0.5 / finest)
+    let (ny, nx) = v.world(x, y)
+    v.center_y += wy - ny
+    v.center_x += wx - nx
+    v.home = false
+    v.changed = true
+}
+
+pub fn Viewer.point(mut v: Viewer, at: Option<(f64, f64)>) { v.hover = at }
+
+// ── Sliders and layer settings ──────────────────────────────────────────────────────────────
+
+pub fn Viewer.move_axis(mut v: Viewer, axis: u64, to: f64) {
+    if axis >= v.axes.len() { return }
+    let last = v.axes[axis].len - 1
+    let at = if to > 0.0 { std.num.min(std.f64.round(to), last.to_f64()).to_u64() } else { 0 }
+    let old = v.axes[axis].at
+    if at == old { return }
+    v.heading = (axis, if at > old { 1 } else { -1 })
+    v.axes[axis].at = at
+    v.focus = axis
+    v.changed = true
+}
+
+/// Steps along the focused axis, stopping at its ends.
+pub fn Viewer.step(mut v: Viewer, by: i32) {
+    if v.focus < v.axes.len() { v.move_axis(v.focus, v.axes[v.focus].at.to_f64() + by.to_f64()) }
+}
+
+pub fn Viewer.shift_focus(mut v: Viewer, by: i32) {
+    if v.axes.len() == 0 { return }
+    let n = v.axes.len().to_i64()
+    v.focus = ((v.focus.to_i64() + by.to_i64()) % n + n).to_u64() % v.axes.len()
+    v.changed = true
+}
+
+/// Starts playing along `axis`, or stops when it already plays.
+pub fn Viewer.play(mut v: Viewer, axis: u64) {
+    if axis >= v.axes.len() { return }
+    v.playing = if v.playing is .Some(a) && a == axis { .None } else { .Some(axis) }
+    v.focus = axis
+    v.changed = true
+}
+
+pub fn Viewer.select(mut v: Viewer, layer: u64) {
+    if layer < v.layers.len() {
+        v.selected = layer
+        v.changed = true
+    }
+}
+
+pub enum Setting { Visible, Opacity, Gamma, Low, High, Linear }
+
+pub fn Viewer.set(mut v: Viewer, layer: u64, what: Setting, x: f64) {
+    if layer >= v.layers.len() || !x.is_finite() { return }
+    match what {
+        .Visible => v.layers[layer].visible = x != 0.0,
+        .Linear => v.layers[layer].linear = x != 0.0,
+        .Opacity => v.layers[layer].opacity = std.num.min(std.num.max(x, 0.0), 1.0),
+        .Gamma => v.layers[layer].gamma = std.num.min(std.num.max(x, 0.01), 10.0),
+        .Low => if v.layers[layer].limits is .Some(w) { v.layers[layer].limits = .Some(Window { lo: x, hi: std.num.max(x, w.hi) }) },
+        .High => if v.layers[layer].limits is .Some(w) { v.layers[layer].limits = .Some(Window { lo: std.num.min(x, w.lo), hi: x }) },
+    }
+    if v.layers[layer].limits is .Some(w) { v.layers[layer].range = join(v.layers[layer].range, w) }
+    v.changed = true
+}
+
+priv fn join(a: Window, b: Window) -> Window { Window { lo: std.num.min(a.lo, b.lo), hi: std.num.max(a.hi, b.hi) } }
+
+pub fn Viewer.set_colormap(mut v: Viewer, layer: u64, name: str) {
+    if layer >= v.layers.len() { return }
+    v.layers[layer].colormap = name.clone()
+    v.layers[layer].lut += 1
+    v.changed = true
+}
+
+pub fn Viewer.set_blending(mut v: Viewer, layer: u64, name: str) {
+    if layer >= v.layers.len() { return }
+    v.layers[layer].blending = name.clone()
+    v.changed = true
+}
+
+/// Takes the data range the server found. `apply` also makes it the contrast limits.
+pub fn Viewer.set_range(mut v: Viewer, layer: u64, found: Window, apply: bool) {
+    if layer >= v.layers.len() || !(found.hi > found.lo) { return }
+    let first = v.layers[layer].limits is .None
+    if first || apply { v.layers[layer].limits = .Some(found) }
+    v.layers[layer].range = if first { found } else { join(v.layers[layer].range, found) }
+    if v.layers[layer].limits is .Some(w) && !first && !apply { v.layers[layer].range = join(found, w) }
+    v.changed = true
+}
+
+/// The 256 colors of a layer.
+pub fn Viewer.lut(v: Viewer, layer: u64) -> Vec<u8> {
+    if layer >= v.layers.len() { return ramp(0, 0xffffff) }
+    let l = v.layers[layer]
+    if l.colormap == "custom" { ramp(0, l.meta.tint ?? 0xffffff) } else { colormap(l.colormap) }
+}
+
+/// The page tables of a layer's levels: little-endian `u16`, 0 for a missing tile, else slot + 1.
+pub fn Viewer.table(v: Viewer, layer: u64) -> [u8] from { v } { v.layers[layer].table.view_of() }
+
+/// The slider positions a layer shows, for the server's `i=` parameter. `None` when a shorter
+/// layer has no such slice.
+pub fn Viewer.index_of(v: Viewer, layer: u64, at: [u64]) -> Option<Vec<u64>> {
+    let lead: [u64] = v.layers[layer].meta.lead
+    let skip = at.len() - lead.len()
+    let out: Vec<u64> = []
+    for i in 0..lead.len() {
+        if at[skip + i] >= lead[i] { return .None }
+        out.push(at[skip + i])
+    }
+    .Some(move out)
+}
+
+/// The current slice of a layer, for its auto-contrast button.
+pub fn Viewer.current(v: Viewer, layer: u64) -> Option<Vec<u64>> {
+    if layer >= v.layers.len() { .None } else { v.index_of(layer, v.position()) }
+}
+
+// ── Planning a frame ────────────────────────────────────────────────────────────────────────
+
+/// Tiles of one level that touch the canvas: rows `y0..y1` and columns `x0..x1`.
+@derive(Copy)
+priv struct Span { y0: u64, y1: u64, x0: u64, x1: u64 }
+
+priv fn Span.count(s: Span) -> u64 { (s.y1 - s.y0) * (s.x1 - s.x0) }
+
+/// Level pixels under the canvas: first row and column, then level pixels per device pixel.
+priv fn Viewer.view(v: Viewer, l: Layer, level: u64) -> (f64, f64, f64, f64) {
+    let k = l.meta.levels[level]
+    let (top, left, _, _) = l.bounds()
+    let (wy, wx) = v.world(0.0, 0.0)
+    let per_y = l.meta.scale_y * k.fy
+    let per_x = l.meta.scale_x * k.fx
+    ((wy - top) / per_y, (wx - left) / per_x, 1.0 / (v.zoom * v.ratio * per_y), 1.0 / (v.zoom * v.ratio * per_x))
+}
+
+priv fn Viewer.span(v: Viewer, l: Layer, level: u64) -> Span {
+    let (y, x, sy, sx) = v.view(l, level)
+    let (y0, y1) = cover(y, y + v.high * sy, l.meta.levels[level].h)
+    let (x0, x1) = cover(x, x + v.wide * sx, l.meta.levels[level].w)
+    Span { y0, y1, x0, x1 }
+}
+
+/// The tiles that cover pixels `from..to` of a side `len` long.
+priv fn cover(from: f64, to: f64, len: u64) -> (u64, u64) {
+    if to <= 0.0 || from >= len.to_f64() { return (0, 0) }
+    let a = if from > 0.0 { from.to_u64() } else { 0 }
+    let b = std.num.min(std.f64.ceil(std.num.min(to, len.to_f64())).to_u64(), len)
+    if b <= a { (0, 0) } else { (a / TILE, (b - 1) / TILE + 1) }
+}
+
+/// The level to draw: the closest to one level pixel per device pixel whose tiles fit in half
+/// of the layer's slots, so the slice on screen and the next one can be resident together.
+priv fn Viewer.level_for(v: Viewer, l: Layer) -> u64 {
+    let n = l.meta.levels.len()
+    let level: u64 = 0
+    for k in 0..n {
+        let (_, _, sy, sx) = v.view(l, k)
+        // Few level pixels per device pixel means magnified.
+        if 1.0 / std.f64.sqrt(sy * sx) <= MAGNIFY { level = k }
+    }
+    while level + 1 < n {
+        let s = v.span(l, level)
+        if (l.roomy || s.count() * 2 <= l.tiles.capacity()) && s.y1 - s.y0 < TABLE && s.x1 - s.x0 < TABLE { break }
+        level += 1
+    }
+    level
+}
+
+/// A number for one slice of a layer.
+priv fn slice_id(lead: [u64], index: [u64]) -> u64 {
+    let id: u64 = 0
+    for i in 0..lead.len() { id = id * lead[i] + index[i] }
+    id
+}
+
+priv struct Want { layer: u64, spot: Spot, index: Vec<u64>, rank: u64 }
+
+/// The tiles slice `at` needs for the current view, most urgent first.
+priv fn Viewer.wants(v: Viewer, at: [u64]) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for n in 0..v.layers.len() {
+        let l = v.layers[n]
+        if !l.visible { continue }
+        let .Some(index) = v.index_of(n, at) else { continue }
+        let slice = slice_id(l.meta.lead, index)
+        let level = v.level_for(l)
+        let last = l.meta.levels.len() - 1
+        // A stored overview is cheap and covers for tiles that are still on the way.
+        if level < last && !l.meta.levels[last].derived {
+            let s = v.span(l, last)
+            for ty in s.y0..s.y1 {
+                for tx in s.x0..s.x1 { out.push(Want { layer: n, spot: Spot { slice, level: last, ty, tx }, index: index.clone(), rank: 0 }) }
+            }
+        }
+        let s = v.span(l, level)
+        for ty in s.y0..s.y1 {
+            for tx in s.x0..s.x1 {
+                // Twice the distance to the middle keeps this in whole numbers.
+                let dy = (ty * 2 + 1).to_i64() - (s.y0 + s.y1).to_i64()
+                let dx = (tx * 2 + 1).to_i64() - (s.x0 + s.x1).to_i64()
+                out.push(Want { layer: n, spot: Spot { slice, level, ty, tx }, index: index.clone(), rank: (dy * dy + dx * dx + 1).to_u64() })
+            }
+        }
+    }
+    out.sort_by { a, b => a.rank.cmp(b.rank) }
+    move out
+}
+
+priv fn Viewer.complete(v: Viewer, wants: [Want]) -> bool {
+    for w in wants { if !v.layers[w.layer].tiles.settled(w.spot) { return false } }
+    true
+}
+
+/// Plans one frame at time `now` in milliseconds.
+pub fn Viewer.frame(mut v: Viewer, now: f64) -> Frame {
+    let out = Frame { draws: [], loads: [], ranges: [], probe: .None, busy: false, again: false, changed: false }
+    if v.wide == 0.0 { return move out }
+    v.time += 1
+    if v.playing is .Some(axis) {
+        out.again = true
+        if v.loading is .None && now - v.stepped >= PLAY_MS {
+            v.stepped = now
+            let next = (v.axes[axis].at + 1) % v.axes[axis].len
+            v.move_axis(axis, next.to_f64())
+            v.heading = (axis, 1)
+        }
+    }
+    for n in 0..v.layers.len() {
+        if v.layers[n].asked { continue }
+        v.layers[n].asked = true
+        out.ranges.push(n)
+    }
+    let wants = v.advance(now)
+    if v.loading is .Some(_) { out.again = true }
+    for w in wants { v.layers[w.layer].tiles.touch(w.spot, v.time) }
+    let on_screen = v.shown.clone()
+    for w in v.wants(on_screen) { v.layers[w.layer].tiles.touch(w.spot, v.time) }
+    out.busy = !v.complete(wants)
+    for w in wants { v.request(w, mut out.loads) }
+    if !out.busy { v.look_ahead(mut out.loads) }
+    v.draw(mut out.draws)
+    out.probe = v.probe()
+    out.changed = v.changed
+    v.changed = false
+    move out
+}
+
+/// Moves on to the slice the sliders ask for once the one on its way has arrived, so scrubbing
+/// shows whole slices as fast as they load. Returns what the slice being loaded, or the one on
+/// screen, still needs.
+priv fn Viewer.advance(mut v: Viewer, now: f64) -> Vec<Want> {
+    // At most: finish one slice, start the next, find it resident too.
+    for _ in 0u64..3 {
+        let target = v.loading.clone() ?? {
+            let goal = v.position()
+            if goal == v.shown {
+                let wants = v.wants(v.shown)
+                if v.complete(wants) { v.blank = false }
+                return move wants
+            }
+            v.loading = .Some(goal.clone())
+            v.since = now
+            move goal
+        }
+        let wants = v.wants(target)
+        if !v.complete(wants) {
+            // The first slice has nothing to replace, and a slow one should not look stuck.
+            if v.blank || now - v.since > PATIENCE_MS {
+                v.shown = move target
+                v.loading = .None
+            }
+            return move wants
+        }
+        v.blank = false
+        v.shown = move target
+        v.loading = .None
+    }
+    v.wants(v.shown)
+}
+
+priv fn Viewer.request(mut v: Viewer, w: Want, mut loads: Vec<Load>) {
+    if v.flights.len() >= FLIGHTS || !v.layers[w.layer].tiles.wanted(w.spot) { return }
+    let slot = v.layers[w.layer].tiles.reserve(w.spot, v.time) ?? return
+    let id = v.next_id
+    v.next_id += 1
+    v.flights.push(Flight { id, layer: w.layer, slot })
+    loads.push(Load { id, layer: w.layer, slot, level: w.spot.level, ty: w.spot.ty, tx: w.spot.tx, index: w.index.clone() })
+}
+
+/// Loads the next slice in the direction of the last step while nothing else is needed. One
+/// connection stays free for whatever the person does next.
+priv fn Viewer.look_ahead(mut v: Viewer, mut loads: Vec<Load>) {
+    let (axis, by) = v.heading
+    if axis >= v.axes.len() || v.axes[axis].len < 2 { return }
+    let at = v.position()
+    for _ in 0u64..2 {
+        let next = at[axis].to_i64() + by
+        if next < 0 || next >= v.axes[axis].len.to_i64() { return }
+        at[axis] = next.to_u64()
+        for w in v.wants(at) {
+            if v.flights.len() + 1 >= FLIGHTS { return }
+            v.request(w, mut loads)
+        }
+    }
+}
+
+/// Ends request `id`: its pixels are on the GPU, or the server refused.
+pub fn Viewer.loaded(mut v: Viewer, id: u64, ok: bool) {
+    for i in 0..v.flights.len() {
+        let f = v.flights[i]
+        if f.id != id { continue }
+        v.layers[f.layer].tiles.finish(f.slot, ok)
+        let _ = try v.flights.swap_remove(i)
+        return
+    }
+}
+
+priv fn Viewer.draw(mut v: Viewer, mut draws: Vec<Draw>) {
+    for n in 0..v.layers.len() {
+        if !v.layers[n].visible { continue }
+        let .Some(limits) = v.layers[n].limits else { continue }
+        let .Some(index) = v.index_of(n, v.shown) else { continue }
+        let slice = slice_id(v.layers[n].meta.lead, index)
+        let level = v.level_for(v.layers[n])
+        let table = v.page_table(n, slice, level)
+        let fresh = table != v.layers[n].table
+        if fresh { v.layers[n].table = move table }
+        let l = v.layers[n]
+        let (y, x, step_y, step_x) = v.view(l, level)
+        let tile = TILE.to_f64()
+        let base_y = std.f64.floor(y / tile) * tile
+        let base_x = std.f64.floor(x / tile) * tile
+        draws.push(Draw {
+            layer: n, level, base_y: base_y.to_i64(), base_x: base_x.to_i64(), off_y: y - base_y, off_x: x - base_x, step_y, step_x,
+            lo: limits.lo, hi: limits.hi, gamma: l.gamma, opacity: l.opacity, blending: l.blending.clone(), linear: l.linear,
+            lut: l.lut, table: fresh,
+        })
+    }
+}
+
+/// Where the visible tiles of a slice are, for the drawn level and those that stand in for it:
+/// every coarser one and the two finer ones left from before zooming out.
+priv fn Viewer.page_table(v: Viewer, layer: u64, slice: u64, level: u64) -> Vec<u8> {
+    let l = v.layers[layer]
+    let out = Vec.zeroed_u8(l.table.len())
+    for k in (if level > 2 { level - 2 } else { 0 })..l.meta.levels.len() {
+        let s = v.span(l, k)
+        for ty in s.y0..std.num.min(s.y1, s.y0 + TABLE) {
+            for tx in s.x0..std.num.min(s.x1, s.x0 + TABLE) {
+                if l.tiles.ready(Spot { slice, level: k, ty, tx }) is .Some(slot) {
+                    out.put_u16_le(((k * TABLE + ty % TABLE) * TABLE + tx % TABLE) * 2, (slot + 1).to_u16())
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Finds the pixel under the pointer in the selected layer.
+priv fn Viewer.probe(v: Viewer) -> Option<Probe> {
+    let (x, y) = v.hover ?? return .None
+    if v.selected >= v.layers.len() { return .None }
+    let l = v.layers[v.selected]
+    let index = v.index_of(v.selected, v.shown) ?? return .None
+    let (wy, wx) = v.world(x, y)
+    let (top, left, _, _) = l.bounds()
+    let py = std.f64.floor((wy - top) / l.meta.scale_y)
+    let px = std.f64.floor((wx - left) / l.meta.scale_x)
+    let place = ""
+    for i in index { place.push("$i, ") }
+    let label = "${l.meta.name} [$place${py.to_i64()}, ${px.to_i64()}]"
+    let none = Probe { label, layer: v.selected, slot: .None, y: 0, x: 0, w: 0, mean: false }
+    if py < 0.0 || px < 0.0 || py >= l.meta.levels[0].h.to_f64() || px >= l.meta.levels[0].w.to_f64() { return .Some(move none) }
+    let slice = slice_id(l.meta.lead, index)
+    // The finest loaded level gives the truest value.
+    for k in 0..l.meta.levels.len() {
+        let m = l.meta.levels[k]
+        let ky = std.num.min((py / m.fy).to_u64(), m.h - 1)
+        let kx = std.num.min((px / m.fx).to_u64(), m.w - 1)
+        if l.tiles.ready(Spot { slice, level: k, ty: ky / TILE, tx: kx / TILE }) is .Some(slot) {
+            none.slot = .Some(slot)
+            none.y = ky % TILE
+            none.x = kx % TILE
+            none.w = std.num.min(m.w - kx / TILE * TILE, TILE)
+            none.mean = k > 0
+            break
+        }
+    }
+    .Some(move none)
+}
+
+pub fn Viewer.panel(v: Viewer) -> Panel {
+    let axes: Vec<PanelAxis> = []
+    for a in v.axes { axes.push(PanelAxis { name: a.name.clone(), len: a.len, at: a.at }) }
+    let layers: Vec<PanelLayer> = []
+    for l in v.layers {
+        let m = l.meta
+        let shape = ""
+        for d in m.lead { shape.push("$d × ") }
+        shape.push("${m.levels[0].h} × ${m.levels[0].w}")
+        layers.push(PanelLayer {
+            name: m.name.clone(), about: "$shape ${m.dtype}", rgb: m.comps > 1, visible: l.visible, opacity: l.opacity,
+            gamma: l.gamma, limits: l.limits, range: l.range, colormap: l.colormap.clone(), blending: l.blending.clone(),
+            linear: l.linear, slots: l.tiles.capacity(),
+        })
+    }
+    let spacing = if v.selected < v.layers.len() { v.layers[v.selected].meta.scale_x } else { 1.0 }
+    Panel {
+        title: v.title.clone(), selected: v.selected, focus: v.focus, playing: v.playing, zoom: v.zoom * spacing, axes, layers,
+        colormaps: colormap_names(),
+    }
+}

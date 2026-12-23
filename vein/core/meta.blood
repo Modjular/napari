@@ -1,0 +1,49 @@
+namespace vein.core
+
+/// What the server tells the viewer about the open images: the body of `/api/meta`.
+@derive(std.Json)
+pub struct Meta {
+    pub title: str,
+    /// Changes with every run, so a browser never reuses tiles of an earlier one.
+    pub session: str,
+    pub layers: Vec<LayerMeta>,
+}
+
+@derive(std.Json)
+pub struct LayerMeta {
+    pub name: str,
+    pub dtype: str,
+    /// Samples per pixel: 1, or 3 and 4 for color.
+    pub comps: u64,
+    /// Names and lengths of the axes a slider steps through.
+    pub axes: Vec<str>,
+    pub lead: Vec<u64>,
+    /// Highest resolution first.
+    pub levels: Vec<LevelMeta>,
+    /// World units per pixel, and the world position of the first pixel's center.
+    pub scale_y: f64,
+    pub scale_x: f64,
+    pub origin_y: f64,
+    pub origin_x: f64,
+    /// Contrast limits when the file names them, else the viewer asks for the data range.
+    pub window: Option<Window>,
+    pub colormap: str,
+    /// `0xrrggbb`, for a color no named colormap has.
+    pub tint: Option<u32>,
+    pub blending: str,
+    pub visible: bool,
+}
+
+@derive(std.Json)
+pub struct LevelMeta {
+    pub h: u64,
+    pub w: u64,
+    /// Full resolution pixels per pixel of this level.
+    pub fy: f64,
+    pub fx: f64,
+    /// Computed by averaging instead of read from the file.
+    pub derived: bool,
+}
+
+@derive(std.Json, Copy)
+pub struct Window { pub lo: f64, pub hi: f64 }

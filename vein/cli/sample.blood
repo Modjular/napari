@@ -1,0 +1,93 @@
+namespace vein
+
+/// A sample type as stored in a file. [[Sample.wire]] says what the browser receives instead.
+@derive(Copy, Eq, Show)
+pub enum Sample { Bool, U8, I8, U16, I16, U32, I32, U64, I64, F16, F32, F64 }
+
+pub fn Sample.size(s: Sample) -> u64 {
+    match s {
+        .Bool | .U8 | .I8 => 1,
+        .U16 | .I16 | .F16 => 2,
+        .U32 | .I32 | .F32 => 4,
+        .U64 | .I64 | .F64 => 8,
+    }
+}
+
+/// The type sent to the GPU. WebGL2 has no 64-bit or filterable half textures, so those become
+/// `float32`, the same narrowing napari applies.
+pub fn Sample.wire(s: Sample) -> vein.core.Dtype {
+    match s {
+        .Bool | .U8 => .U8,
+        .I8 => .I8,
+        .U16 => .U16,
+        .I16 => .I16,
+        .U32 => .U32,
+        .I32 => .I32,
+        .U64 | .I64 | .F16 | .F32 | .F64 => .F32,
+    }
+}
+
+/// Reverses the bytes of every `size`-byte item.
+pub fn swap_items(mut bytes: [u8], size: u64) {
+    if size < 2 { return }
+    let items = bytes.len() / size
+    for i in 0..items {
+        let at = i * size
+        for k in 0..size / 2 {
+            let low = bytes[at + k]
+            bytes[at + k] = bytes[at + size - 1 - k]
+            bytes[at + size - 1 - k] = low
+        }
+    }
+}
+
+/// Converts little-endian samples of type `s` to its wire type.
+pub fn to_wire(move bytes: Vec<u8>, s: Sample) -> Vec<u8> {
+    if s.wire().size() == s.size() && s != .Bool { return move bytes }
+    if s == .Bool {
+        for b in mut bytes { if b != 0 { b = 1 } }
+        return move bytes
+    }
+    let size = s.size()
+    let count = bytes.len() / size
+    let out = Vec<u8>.with_capacity(count * 4)
+    for i in 0..count {
+        let at = i * size
+        let v: f32 = match s {
+            .F16 => std.f16.from_bits(std.bytes.load_u16_le(bytes, at)).to_f32(),
+            .F64 => std.f64.from_bits(std.bytes.load_u64_le(bytes, at)).to_f32(),
+            .I64 => std.bytes.load_i64_le(bytes, at).to_f32(),
+            _ => std.bytes.load_u64_le(bytes, at).to_f32(),
+        }
+        out.push_u32_le(v.to_bits())
+    }
+    move out
+}
+
+/// The product of `dims`, refused when it does not fit a machine that could hold the bytes.
+pub fn product(dims: [u64]) -> u64 fails { Bad } {
+    let n: u64 = 1
+    for d in dims {
+        n = n.checked_mul(d) catch { _ => fail Bad { message: "array dimensions are too large" } }
+    }
+    if n > 1u64 << 48 { fail Bad { message: "array dimensions are too large" } }
+    n
+}
+
+/// numpy's name for the type.
+pub fn Sample.name(s: Sample) -> str {
+    match s {
+        .Bool => "bool",
+        .U8 => "uint8",
+        .I8 => "int8",
+        .U16 => "uint16",
+        .I16 => "int16",
+        .U32 => "uint32",
+        .I32 => "int32",
+        .U64 => "uint64",
+        .I64 => "int64",
+        .F16 => "float16",
+        .F32 => "float32",
+        .F64 => "float64",
+    }
+}

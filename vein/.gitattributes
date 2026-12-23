@@ -1,0 +1,3 @@
+*.blood linguist-language=Rust
+cli/assets.blood linguist-generated=true -diff
+core/colormap_data.blood linguist-generated=true

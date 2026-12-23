@@ -1,0 +1,15 @@
+/// `vein show IMAGE`: decodes images on this machine and serves the viewer to a browser.
+Package {
+    name: "vein"
+    version: "0.1.0"
+    entry: "vein.main"
+    deps: [
+        Dep { name: "vein.core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "cache", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "snappy", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

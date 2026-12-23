@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vein</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23232428'/%3E%3Cpath d='M7 8l9 17 9-17' fill='none' stroke='%23e35b6f' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<aside aria-label="Layers">
+  <section id="controls" aria-label="Layer controls" hidden>
+    <h1 id="about-name"></h1>
+    <p id="about"></p>
+    <label for="opacity">opacity</label>
+    <span class="field"><input id="opacity" type="range" min="0" max="1" step="0.01"><output id="opacity-out"></output></span>
+    <span class="label" id="limits-label">contrast</span>
+    <span class="field" id="limits" role="group" aria-labelledby="limits-label">
+      <span class="pair">
+        <span class="track"></span>
+        <input id="low" type="range" aria-label="lower contrast limit">
+        <input id="high" type="range" aria-label="upper contrast limit">
+      </span>
+      <span class="numbers">
+        <input id="low-number" type="text" inputmode="decimal" aria-label="lower contrast limit value">
+        <button id="auto" title="Fit contrast to this slice (C)">auto</button>
+        <input id="high-number" type="text" inputmode="decimal" aria-label="upper contrast limit value">
+      </span>
+    </span>
+    <label for="gamma">gamma</label>
+    <span class="field"><input id="gamma" type="range" min="0.2" max="2" step="0.01"><output id="gamma-out"></output></span>
+    <label for="colormap" class="mono">colormap</label>
+    <span class="field mono"><select id="colormap"></select><canvas id="swatch" width="256" height="1"></canvas></span>
+    <label for="blending">blending</label>
+    <span class="field"><select id="blending"><option>translucent</option><option>additive</option><option>minimum</option><option>opaque</option></select></span>
+    <label for="interpolation">interpolation</label>
+    <span class="field"><select id="interpolation"><option>nearest</option><option>linear</option></select></span>
+  </section>
+  <ul id="layers" aria-label="Layer list"></ul>
+  <footer><button id="home" title="Fit everything in the window (Home)">reset view</button></footer>
+</aside>
+<main>
+  <canvas id="view" tabindex="0" aria-label="Image"></canvas>
+  <div id="notice" role="alert" hidden></div>
+  <div id="axes"></div>
+  <div id="status"><span id="probe">loading…</span><span id="trouble"></span><span id="scale"></span></div>
+</main>
+</body>
+</html>

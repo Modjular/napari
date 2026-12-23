@@ -1,0 +1,57 @@
+namespace vein.core
+
+/// The colormaps the viewer offers, in menu order.
+pub fn colormap_names() -> Vec<str> {
+    [
+        "gray", "gray_r", "red", "green", "blue", "cyan", "magenta", "yellow",
+        "bop blue", "bop orange", "bop purple",
+        "cividis", "inferno", "magma", "plasma", "turbo", "twilight", "viridis",
+    ]
+}
+
+/// 256 RGBA entries for the colormap called `name`; gray when there is no such one.
+pub fn colormap(name: str) -> Vec<u8> {
+    match name {
+        "gray_r" => ramp(0xffffff, 0),
+        "red" => ramp(0, 0xff0000),
+        "green" => ramp(0, 0x00ff00),
+        "blue" => ramp(0, 0x0000ff),
+        "cyan" => ramp(0, 0x00ffff),
+        "magenta" => ramp(0, 0xff00ff),
+        "yellow" => ramp(0, 0xffff00),
+        "bop blue" => table(vein.core.tables.BOP_BLUE),
+        "bop orange" => table(vein.core.tables.BOP_ORANGE),
+        "bop purple" => table(vein.core.tables.BOP_PURPLE),
+        "cividis" => table(vein.core.tables.CIVIDIS),
+        "inferno" => table(vein.core.tables.INFERNO),
+        "magma" => table(vein.core.tables.MAGMA),
+        "plasma" => table(vein.core.tables.PLASMA),
+        "turbo" => table(vein.core.tables.TURBO),
+        "twilight" => table(vein.core.tables.TWILIGHT),
+        "viridis" => table(vein.core.tables.VIRIDIS),
+        _ => ramp(0, 0xffffff),
+    }
+}
+
+priv fn table(rgb: [u8]) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(1024)
+    for i in 0u64..256 {
+        for c in 0u64..3 { out.push(rgb[i * 3 + c]) }
+        out.push(255)
+    }
+    move out
+}
+
+/// Fades from color `low` to color `high`, both `0xrrggbb`.
+pub fn ramp(low: u32, high: u32) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(1024)
+    for i in 0u32..256 {
+        for shift in [16u32, 8, 0] {
+            let a = (low >> shift) & 255
+            let b = (high >> shift) & 255
+            out.push(((a * (255 - i) + b * i + 127) / 255).to_u8())
+        }
+        out.push(255)
+    }
+    move out
+}

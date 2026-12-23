@@ -1,0 +1,99 @@
+/// PNG, JPEG, GIF, BMP and WebP files, decoded whole.
+namespace vein.raster
+
+pub struct Picture {
+    pub w: u64,
+    pub h: u64,
+    pub sample: vein.Sample,
+    pub comps: u64,
+    pub bytes: Vec<u8>,
+}
+
+priv const MAX_PIXELS: u64 = 1u64 << 30
+
+priv fn bad(message: str) -> vein.Bad { vein.Bad { message: message.clone() } }
+
+pub fn decode(data: [u8]) -> Picture fails { vein.Bad } {
+    if deep_png(data) is .Some(head) { return png16(data, head)? }
+    let pic = image.decode(data, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch {
+        _ => fail bad("not a TIFF, zarr, PNG, JPEG, GIF, BMP or WebP image vein can read"),
+    }
+    let n = pic.w.to_u64() * pic.h.to_u64()
+    let px: [u8] = pic.pixels
+    let gray = true
+    let opaque = true
+    for i in 0..n {
+        if px[i * 4] != px[i * 4 + 1] || px[i * 4] != px[i * 4 + 2] { gray = false }
+        if px[i * 4 + 3] != 255 { opaque = false }
+    }
+    let comps: u64 = if !opaque { 4 } else if gray { 1 } else { 3 }
+    let bytes = Vec<u8>.with_capacity(n * comps)
+    for i in 0..n { for c in 0..comps { bytes.push(px[i * 4 + c]) } }
+    Picture { w: pic.w.to_u64(), h: pic.h.to_u64(), sample: .U8, comps, bytes }
+}
+
+@derive(Copy)
+priv struct Head { w: u64, h: u64, comps: u64 }
+
+/// The header of a 16-bit PNG that is not interlaced. The general decoder keeps only 8 bits.
+priv fn deep_png(data: [u8]) -> Option<Head> {
+    if data.len() < 33 || !data.starts_with(b"\x89PNG\r\n\x1a\n") || data[24] != 16 || data[28] != 0 { return .None }
+    let comps: u64 = match data[25] { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => return .None }
+    .Some(Head { w: std.bytes.load_u32_be(data, 16).to_u64(), h: std.bytes.load_u32_be(data, 20).to_u64(), comps })
+}
+
+@overflow(wrap)
+priv fn png16(data: [u8], head: Head) -> Picture fails { vein.Bad } {
+    let Head { w, h, comps } = head
+    if w == 0 || h == 0 || w * h > MAX_PIXELS { fail bad("the PNG size is out of range") }
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        if len > data.len() - at - 12 { fail bad("the PNG file is truncated") }
+        if data[at + 4..at + 8].starts_with(b"IDAT") { packed.append_copy(data[at + 8..at + 8 + len].to_vec()) }
+        at += len + 12
+    }
+    let step = comps * 2
+    let row = w * step
+    let raw = vein.codec.zlib(packed, (row + 1) * h)?
+    if raw.len() < (row + 1) * h { fail bad("the PNG file is truncated") }
+    let out = Vec.zeroed_u8(row * h)
+    for y in 0..h {
+        let from = y * (row + 1)
+        let to = y * row
+        let filter = raw[from]
+        for x in 0..row {
+            let left = if x >= step { out[to + x - step] } else { 0 }
+            let up = if y > 0 { out[to + x - row] } else { 0 }
+            let corner = if x >= step && y > 0 { out[to + x - row - step] } else { 0 }
+            let guess: u8 = match filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left.to_u16() + up.to_u16()) / 2).to_u8(),
+                _ => paeth(left, up, corner),
+            }
+            out[to + x] = raw[from + 1 + x] + guess
+        }
+    }
+    vein.swap_items(mut out, 2)
+    if comps != 2 { return Picture { w, h, sample: .U16, comps, bytes: move out } }
+    // Gray with alpha: keep the gray.
+    let gray = Vec<u8>.with_capacity(w * h * 2)
+    for i in 0..w * h {
+        gray.push(out[i * 4])
+        gray.push(out[i * 4 + 1])
+    }
+    Picture { w, h, sample: .U16, comps: 1, bytes: move gray }
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = magnitude(p - a.to_i32())
+    let pb = magnitude(p - b.to_i32())
+    let pc = magnitude(p - c.to_i32())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn magnitude(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }

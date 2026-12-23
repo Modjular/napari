@@ -1,0 +1,13 @@
+namespace vein
+
+/// Why an image could not be opened or read, in words for the person who asked for it.
+@derive(Eq, Show)
+pub struct Bad {
+    pub message: str,
+}
+
+/// Turns a file system failure into a `Bad` that names the path.
+pub fn Bad.of_io(e: std.sys.IoError, path: str) -> Bad {
+    let at: view str = if e.path.len() > 0 { e.path } else { path }
+    Bad { message: "$at: ${e.kind.message()}" }
+}

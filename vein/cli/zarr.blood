@@ -1,0 +1,726 @@
+/// Zarr v2 and v3 arrays in a directory store, and the OME-NGFF metadata that groups them.
+namespace vein.zarr
+
+/// No decoded chunk may be larger than this, whatever its metadata claims.
+priv const MAX_CHUNK_BYTES: u64 = 1u64 << 32
+
+/// A compressor or checksum: bytes in, bytes out.
+@derive(Copy, Eq, Show)
+pub enum Codec { Blosc, Gzip, Zlib, Zstd, Lz4, Crc32c }
+
+/// Inner chunks packed into one file per outer chunk (`sharding_indexed`).
+pub struct Shard {
+    /// Shape of the outer chunk, which is one file.
+    pub outer: Vec<u64>,
+    /// How many inner chunks one file holds.
+    pub count: u64,
+    pub index_checksum: bool,
+    pub index_first: bool,
+}
+
+pub struct Array {
+    pub dir: str,
+    pub shape: Vec<u64>,
+    /// The smallest unit that can be read: a chunk, or an inner chunk of a shard.
+    pub chunk: Vec<u64>,
+    pub sample: vein.Sample,
+    pub names: Vec<str>,
+    priv big_endian: bool,
+    /// One little-endian item, repeated wherever a chunk is missing.
+    pub fill: Vec<u8>,
+    /// Stored axis `i` is array axis `order[i]`; empty for C order.
+    priv order: Vec<u64>,
+    /// In encoding order; decoding walks them backwards.
+    priv codecs: Vec<Codec>,
+    priv prefix: str,
+    priv separator: str,
+    pub shard: Option<Shard>,
+}
+
+/// Display settings for one channel, from the `omero` block.
+pub struct Channel {
+    pub label: str,
+    /// `0xrrggbb`.
+    pub color: Option<u32>,
+    pub window: Option<(f64, f64)>,
+    pub active: bool,
+}
+
+/// What a path in a store turned out to hold.
+pub struct Image {
+    pub name: str,
+    /// Highest resolution first.
+    pub levels: Vec<Array>,
+    pub axes: Vec<str>,
+    /// World units per pixel of the first level, one per axis.
+    pub scale: Vec<f64>,
+    pub translate: Vec<f64>,
+    pub channel_axis: Option<u64>,
+    pub channels: Vec<Channel>,
+    pub notes: Vec<str>,
+}
+
+priv fn bad(message: str) -> vein.Bad { vein.Bad { message: message.clone() } }
+
+priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { vein.Bad } {
+    let text = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => return .None,
+        e => fail vein.Bad.of_io(e, path),
+    }
+    // Python writes NaN and Infinity as bare words, which JSON does not have.
+    let value = std.json.Value.parse_bytes(text) catch {
+        _ => std.json.Value.parse_bytes(quote_nonfinite(text)) catch { _ => fail bad("$path is not valid JSON") },
+    }
+    .Some(move value)
+}
+
+priv fn quote_nonfinite(text: [u8]) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(text.len() + 16)
+    let at: u64 = 0
+    let quoted = false
+    while at < text.len() {
+        let c = text[at]
+        if quoted {
+            if c == '\\' && at + 1 < text.len() {
+                out.push(c)
+                at += 1
+            } else if c == '"' {
+                quoted = false
+            }
+            out.push(text[at])
+            at += 1
+            continue
+        }
+        if c == '"' { quoted = true }
+        let word: view str = if text[at..].starts_with("-Infinity") { "-Infinity" }
+            else if text[at..].starts_with("Infinity") { "Infinity" }
+            else if text[at..].starts_with("NaN") { "NaN" }
+            else { "" }
+        if word.len() > 0 {
+            out.push('"')
+            let bytes: [u8] = word
+            for b in bytes { out.push(b) }
+            out.push('"')
+            at += word.len()
+        } else {
+            out.push(c)
+            at += 1
+        }
+    }
+    move out
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn dims_of(v: std.json.Value, key: str) -> Vec<u64> fails { vein.Bad } {
+    let .Some(list) = v.get_view(key) else { fail bad("zarr metadata has no $key") }
+    let out: Vec<u64> = []
+    for i in 0..list.len() {
+        let n = if list.at_view(i) is .Some(x) { x.as_u64() } else { Option<u64>.None }
+        out.push(n ?? fail bad("zarr metadata has a bad $key"))
+    }
+    move out
+}
+
+priv fn floats_of(v: std.json.Value, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) { out.push(x.as_f64() ?? 1.0) }
+        }
+    }
+    move out
+}
+
+/// Whether `path` is a Zarr array or group.
+pub fn is_store(path: str) -> bool needs { std.sys.Fs } {
+    for name in ["zarr.json", ".zarray", ".zgroup", ".zattrs"] {
+        if std.sys.Fs.exists(std.path.join(path, name)) ?? false { return true }
+    }
+    false
+}
+
+// ── Array metadata ──────────────────────────────────────────────────────────────────────────
+
+priv fn sample_v2(name: str) -> (vein.Sample, bool) fails { vein.Bad } {
+    if name.len() < 3 { fail bad("zarr dtype $name is not supported") }
+    let sample: vein.Sample = match name[1..name.len()] {
+        "b1" => .Bool,
+        "u1" => .U8,
+        "i1" => .I8,
+        "u2" => .U16,
+        "i2" => .I16,
+        "u4" => .U32,
+        "i4" => .I32,
+        "u8" => .U64,
+        "i8" => .I64,
+        "f2" => .F16,
+        "f4" => .F32,
+        "f8" => .F64,
+        _ => fail bad("zarr dtype $name is not supported"),
+    }
+    (sample, name.byte(0) == '>')
+}
+
+priv fn sample_v3(name: str) -> vein.Sample fails { vein.Bad } {
+    match name {
+        "bool" => .Bool,
+        "uint8" => .U8,
+        "int8" => .I8,
+        "uint16" => .U16,
+        "int16" => .I16,
+        "uint32" => .U32,
+        "int32" => .I32,
+        "uint64" => .U64,
+        "int64" => .I64,
+        "float16" => .F16,
+        "float32" => .F32,
+        "float64" => .F64,
+        _ => fail bad("zarr data type $name is not supported"),
+    }
+}
+
+/// One little-endian item holding `value`; anything unreadable is zero.
+priv fn fill_item(value: Option<view std.json.Value>, sample: vein.Sample) -> Vec<u8> {
+    let size = sample.size()
+    let out = Vec.zeroed_u8(size)
+    let .Some(v) = value else { return move out }
+    let bits: u64 = 0
+    if v.as_bool() is .Some(b) {
+        bits = if b { 1 } else { 0 }
+    } else if sample is .F16 | .F32 | .F64 {
+        let word = v.as_str() ?? ""
+        let x: f64 = if word == "NaN" { std.f64.NAN }
+            else if word == "Infinity" { std.f64.INFINITY }
+            else if word == "-Infinity" { 0.0 - std.f64.INFINITY }
+            else { v.as_f64() ?? 0.0 }
+        bits = match sample {
+            .F16 => x.to_f16().to_bits().to_u64(),
+            .F32 => x.to_f32().to_bits().to_u64(),
+            _ => x.to_bits(),
+        }
+    } else if v.as_u64() is .Some(n) {
+        bits = n
+    } else if v.as_i64() is .Some(n) {
+        bits = n.to_u64()
+    } else if v.as_f64() is .Some(x) {
+        bits = x.to_i64().to_u64()
+    }
+    for i in 0..size { out[i] = ((bits >> (i * 8)) & 255).to_u8() }
+    move out
+}
+
+priv fn check_grid(a: Array) fails { vein.Bad } {
+    if a.shape.len() < 2 { fail bad("${a.dir}: an image needs at least two dimensions") }
+    if a.chunk.len() != a.shape.len() { fail bad("${a.dir}: chunk and array shapes disagree") }
+    for d in a.shape { if d == 0 { fail bad("${a.dir}: the array is empty") } }
+    for d in a.chunk { if d == 0 { fail bad("${a.dir}: zero-sized chunks") } }
+    let _ = vein.product(a.shape)?
+    if vein.product(a.chunk)? * a.sample.size() > MAX_CHUNK_BYTES { fail bad("${a.dir}: chunks are larger than 4 GiB") }
+    if a.order.len() > 0 {
+        let seen = Vec.filled<bool>(a.shape.len(), false)
+        if a.order.len() != a.shape.len() { fail bad("${a.dir}: bad transpose order") }
+        for k in a.order {
+            if k >= seen.len() || seen[k] { fail bad("${a.dir}: bad transpose order") }
+            seen[k] = true
+        }
+    }
+}
+
+priv fn array_v2(dir: str, meta: std.json.Value, attrs: Option<std.json.Value>) -> Array fails { vein.Bad } {
+    let dtype = text_of(meta, "dtype")
+    if dtype.len() == 0 { fail bad("$dir: structured zarr dtypes are not supported") }
+    let (sample, big_endian) = sample_v2(dtype)?
+    let shape = dims_of(meta, "shape")?
+    if meta.get_view("filters") is .Some(filters) && filters.len() > 0 {
+        let first = if filters.at_view(0) is .Some(f) { text_of(f, "id") } else { "" }
+        fail bad("$dir: the zarr filter $first is not supported")
+    }
+    let codecs: Vec<Codec> = []
+    if meta.get_view("compressor") is .Some(c) && !c.is_null() {
+        let id = text_of(c, "id")
+        codecs.push(match id {
+            "blosc" => Codec.Blosc,
+            "gzip" => .Gzip,
+            "zlib" => .Zlib,
+            "zstd" => .Zstd,
+            "lz4" => .Lz4,
+            _ => fail bad("$dir: the zarr compressor $id is not supported"),
+        })
+    }
+    let order: Vec<u64> = []
+    if text_of(meta, "order") == "F" {
+        for i in 0..shape.len() { order.push(shape.len() - 1 - i) }
+    }
+    let separator = text_of(meta, "dimension_separator")
+    if separator.len() == 0 { separator = "." }
+    let names: Vec<str> = []
+    if attrs is .Some(a) && a.get_view("_ARRAY_DIMENSIONS") is .Some(list) { names = names_in(list) }
+    let out = Array {
+        dir: dir.clone(),
+        chunk: dims_of(meta, "chunks")?,
+        shape,
+        sample,
+        names,
+        big_endian,
+        fill: fill_item(meta.get_view("fill_value"), sample),
+        order,
+        codecs,
+        prefix: "",
+        separator,
+        shard: .None,
+    }
+    check_grid(out)?
+    move out
+}
+
+priv fn names_in(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        out.push(if list.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" })
+    }
+    move out
+}
+
+/// The array-to-bytes and bytes-to-bytes codecs of one v3 pipeline.
+priv struct Pipeline {
+    codecs: Vec<Codec>,
+    order: Vec<u64>,
+    big_endian: bool,
+}
+
+priv fn pipeline_v3(dir: str, list: std.json.Value) -> Pipeline fails { vein.Bad } {
+    let out = Pipeline { codecs: [], order: [], big_endian: false }
+    for i in 0..list.len() {
+        let .Some(c) = list.at_view(i) else { continue }
+        let name = text_of(c, "name")
+        match name {
+            "bytes" => {
+                if c.get_view("configuration") is .Some(conf) { out.big_endian = text_of(conf, "endian") == "big" }
+            },
+            "transpose" => {
+                if out.order.len() > 0 { fail bad("$dir: repeated transpose codecs are not supported") }
+                if c.get_view("configuration") is .Some(conf) { out.order = dims_of(conf, "order")? }
+            },
+            "blosc" => out.codecs.push(.Blosc),
+            "gzip" => out.codecs.push(.Gzip),
+            "zstd" => out.codecs.push(.Zstd),
+            "crc32c" => out.codecs.push(.Crc32c),
+            _ => fail bad("$dir: the zarr codec $name is not supported"),
+        }
+    }
+    move out
+}
+
+priv fn array_v3(dir: str, meta: std.json.Value) -> Array fails { vein.Bad } {
+    let sample = sample_v3(text_of(meta, "data_type"))?
+    let shape = dims_of(meta, "shape")?
+    let chunk: Vec<u64> = []
+    if meta.get_view("chunk_grid") is .Some(grid) {
+        if text_of(grid, "name") != "regular" { fail bad("$dir: only regular zarr chunk grids are supported") }
+        if grid.get_view("configuration") is .Some(conf) { chunk = dims_of(conf, "chunk_shape")? }
+    }
+    let prefix = "c"
+    let separator = "/"
+    if meta.get_view("chunk_key_encoding") is .Some(enc) {
+        if text_of(enc, "name") == "v2" {
+            prefix = ""
+            separator = "."
+        }
+        if enc.get_view("configuration") is .Some(conf) {
+            let given = text_of(conf, "separator")
+            if given.len() > 0 { separator = given }
+        }
+    }
+    let .Some(list) = meta.get_view("codecs") else { fail bad("$dir: zarr metadata has no codecs") }
+    let shard: Option<Shard> = .None
+    let pipe = Pipeline { codecs: [], order: [], big_endian: false }
+    let first = if list.at_view(0) is .Some(c) { text_of(c, "name") } else { "" }
+    if first == "sharding_indexed" && list.len() == 1 {
+        let .Some(c) = list.at_view(0) else { fail bad("$dir: bad codecs") }
+        let .Some(conf) = c.get_view("configuration") else { fail bad("$dir: the sharding codec has no configuration") }
+        let .Some(inner) = conf.get_view("codecs") else { fail bad("$dir: the sharding codec has no codecs") }
+        pipe = pipeline_v3(dir, inner)?
+        let index = if conf.get_view("index_codecs") is .Some(x) { pipeline_v3(dir, x)? } else { Pipeline { codecs: [.Crc32c], order: [], big_endian: false } }
+        let checksum = index.codecs.len() == 1 && index.codecs[0] == .Crc32c
+        if index.big_endian || index.order.len() > 0 || !(checksum || index.codecs.len() == 0) {
+            fail bad("$dir: this shard index encoding is not supported")
+        }
+        let inner_shape = dims_of(conf, "chunk_shape")?
+        if inner_shape.len() != chunk.len() { fail bad("$dir: bad inner chunk shape") }
+        let count: u64 = 1
+        for i in 0..chunk.len() {
+            if inner_shape[i] == 0 || chunk[i] % inner_shape[i] != 0 { fail bad("$dir: bad inner chunk shape") }
+            count *= chunk[i] / inner_shape[i]
+        }
+        shard = .Some(Shard { outer: move chunk, count, index_checksum: checksum, index_first: text_of(conf, "index_location") == "start" })
+        chunk = move inner_shape
+    } else {
+        pipe = pipeline_v3(dir, list)?
+    }
+    let names: Vec<str> = []
+    if meta.get_view("dimension_names") is .Some(given) { names = names_in(given) }
+    let Pipeline { codecs, order, big_endian } = move pipe
+    let out = Array {
+        dir: dir.clone(),
+        shape,
+        chunk,
+        sample,
+        names,
+        big_endian,
+        fill: fill_item(meta.get_view("fill_value"), sample),
+        order,
+        codecs,
+        prefix,
+        separator,
+        shard,
+    }
+    check_grid(out)?
+    move out
+}
+
+/// The metadata of one node in a store.
+priv enum Node {
+    Leaf(Array),
+    /// A group with its attributes; the OME block is already unwrapped.
+    Group(std.json.Value),
+}
+
+priv fn node(dir: str) -> Option<Node> needs { std.sys.Fs } fails { vein.Bad } {
+    if read_json(std.path.join(dir, "zarr.json"))? is .Some(meta) {
+        if text_of(meta, "node_type") == "array" { return .Some(.Leaf(array_v3(dir, meta)?)) }
+        if meta.get_view("attributes") is .Some(attrs) {
+            if attrs.get_view("ome") is .Some(ome) { return .Some(.Group(ome.to_owned())) }
+            return .Some(.Group(attrs.to_owned()))
+        }
+        return .Some(.Group(std.json.Value.Null))
+    }
+    let attrs = read_json(std.path.join(dir, ".zattrs"))?
+    if read_json(std.path.join(dir, ".zarray"))? is .Some(meta) { return .Some(.Leaf(array_v2(dir, meta, attrs)?)) }
+    if attrs is .Some(found) { return .Some(.Group(found.clone())) }
+    if std.sys.Fs.exists(std.path.join(dir, ".zgroup")) ?? false { return .Some(.Group(std.json.Value.Null)) }
+    .None
+}
+
+// ── Groups ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn plain(name: str, move levels: Vec<Array>, move notes: Vec<str>) -> Image {
+    let rank = levels[0].shape.len()
+    let axes: Vec<str> = []
+    for i in 0..rank {
+        let named = i < levels[0].names.len() && levels[0].names[i].len() > 0
+        axes.push(if named { levels[0].names[i].clone() } else { "$i" })
+    }
+    Image {
+        name: name.clone(),
+        levels,
+        axes,
+        scale: Vec.filled<f64>(rank, 1.0),
+        translate: Vec.filled<f64>(rank, 0.0),
+        channel_axis: .None,
+        channels: [],
+        notes,
+    }
+}
+
+/// Opens the array or image at `dir`, following napari's rules for plain groups.
+pub fn open(dir: str) -> Image needs { std.sys.Fs } fails { vein.Bad } {
+    let name = base_name(dir)
+    match move node(dir)? {
+        .None => fail bad("$dir is not a zarr array or group"),
+        .Some(.Leaf(a)) => plain(name, [a.clone()], []),
+        .Some(.Group(attrs)) => {
+            if attrs.get_view("multiscales") is .Some(list) && list.at_view(0) is .Some(first) {
+                return multiscale(dir, name, attrs, first)?
+            }
+            if attrs.get_view("plate") is .Some(_) { fail bad("$dir is an HCS plate; open one of its fields, such as $dir/A/1/0") }
+            if attrs.get_view("bioformats2raw.layout") is .Some(_) {
+                return open(std.path.join(dir, "0"))?
+            }
+            group(dir, name)?
+        },
+    }
+}
+
+/// `data.zarr` for `/a/data.zarr/`, and `data.zarr/0` for a node inside a store.
+priv fn base_name(dir: str) -> str {
+    let parts: Vec<str> = []
+    for p in dir.split("/") { if p.len() > 0 { parts.push(p.clone()) } }
+    if parts.len() == 0 { return dir.clone() }
+    let from = parts.len() - 1
+    for i in 0..parts.len() { if parts[i].ends_with(".zarr") { from = i } }
+    let out = ""
+    for i in from..parts.len() {
+        if i > from { out.push("/") }
+        out.push(parts[i])
+    }
+    move out
+}
+
+priv fn group(dir: str, name: str) -> Image needs { std.sys.Fs } fails { vein.Bad } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) catch { e => fail vein.Bad.of_io(e, dir) } {
+        if e.kind is .Dir | .Symlink { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let arrays: Vec<Array> = []
+    let groups: Vec<str> = []
+    for child in names {
+        match move node(std.path.join(dir, child))? {
+            .Some(.Leaf(a)) => arrays.push(a.clone()),
+            .Some(.Group(_)) => groups.push(child.clone()),
+            .None => {},
+        }
+    }
+    if groups.len() > 0 {
+        let out = open(std.path.join(dir, groups[0]))?
+        if groups.len() > 1 { out.notes.push("$dir has ${groups.len()} groups; showing ${groups[0]}") }
+        return move out
+    }
+    if arrays.len() == 0 { fail bad("no arrays found in the zarr group $dir") }
+    arrays.sort_by { a, b => pixels(b).cmp(pixels(a)) }
+    let pyramid = true
+    for i in 1..arrays.len() {
+        if arrays[i].shape.len() != arrays[0].shape.len() || arrays[i].sample != arrays[0].sample || pixels(arrays[i]) >= pixels(arrays[i - 1]) {
+            pyramid = false
+        }
+    }
+    let notes: Vec<str> = []
+    if !pyramid {
+        notes.push("$dir has ${arrays.len()} unrelated arrays; showing ${base_name(arrays[0].dir)}")
+        arrays.truncate(1)
+    }
+    plain(name, move arrays, move notes)
+}
+
+priv fn pixels(a: Array) -> u64 {
+    let n: u64 = 1
+    for d in a.shape { n *= d }
+    n
+}
+
+/// Folds one `coordinateTransformations` list into `scale` and `translate`.
+priv fn transform(holder: std.json.Value, mut scale: Vec<f64>, mut translate: Vec<f64>) {
+    let .Some(list) = holder.get_view("coordinateTransformations") else { return }
+    for i in 0..list.len() {
+        let .Some(t) = list.at_view(i) else { continue }
+        let by = floats_of(t, "scale")
+        if by.len() == scale.len() {
+            for k in 0..by.len() {
+                if by[k] > 0.0 {
+                    scale[k] *= by[k]
+                    translate[k] *= by[k]
+                }
+            }
+        }
+        let shift = floats_of(t, "translation")
+        if shift.len() == translate.len() {
+            for k in 0..shift.len() { translate[k] += shift[k] }
+        }
+    }
+}
+
+priv fn multiscale(dir: str, name: str, attrs: std.json.Value, meta: std.json.Value) -> Image
+    needs { std.sys.Fs } fails { vein.Bad }
+{
+    let .Some(datasets) = meta.get_view("datasets") else { fail bad("$dir: multiscales has no datasets") }
+    let levels: Vec<Array> = []
+    let scale: Vec<f64> = []
+    let translate: Vec<f64> = []
+    for i in 0..datasets.len() {
+        let .Some(d) = datasets.at_view(i) else { continue }
+        let path = std.path.join(dir, text_of(d, "path"))
+        match move node(path)? {
+            .Some(.Leaf(a)) => {
+                if levels.len() > 0 && (a.shape.len() != levels[0].shape.len() || a.sample != levels[0].sample) {
+                    fail bad("$path does not match the first resolution level")
+                }
+                if levels.len() == 0 {
+                    scale = Vec.filled<f64>(a.shape.len(), 1.0)
+                    translate = Vec.filled<f64>(a.shape.len(), 0.0)
+                    transform(d, mut scale, mut translate)
+                }
+                levels.push(a.clone())
+            },
+            _ => fail bad("$path is listed as a resolution level but is not a zarr array"),
+        }
+    }
+    if levels.len() == 0 { fail bad("$dir: multiscales lists no datasets") }
+    transform(meta, mut scale, mut translate)
+    let rank = levels[0].shape.len()
+    let axes: Vec<str> = []
+    let channel_axis: Option<u64> = .None
+    if meta.get_view("axes") is .Some(list) && list.len() == rank {
+        for i in 0..rank {
+            let .Some(a) = list.at_view(i) else { continue }
+            let axis = a.as_str() ?? text_of(a, "name")
+            if text_of(a, "type") == "channel" || axis == "c" { channel_axis = .Some(i) }
+            axes.push(move axis)
+        }
+    } else {
+        // Before version 0.3 every image was five-dimensional.
+        let all = ["t", "c", "z", "y", "x"]
+        for i in 0..rank { axes.push(if rank <= 5 { all[5 - rank + i].clone() } else { "$i" }) }
+        if rank == 5 { channel_axis = .Some(1) }
+    }
+    if channel_axis is .Some(c) && c + 2 >= rank { channel_axis = .None }
+    let channels: Vec<Channel> = []
+    if attrs.get_view("omero") is .Some(omero) && omero.get_view("channels") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            channels.push(channel_of(c))
+        }
+    }
+    let label = text_of(meta, "name")
+    if label.len() == 0 || label == "/" { label = name.clone() }
+    Image { name: label, levels, axes, scale, translate, channel_axis, channels, notes: [] }
+}
+
+priv fn channel_of(c: std.json.Value) -> Channel {
+    let color: Option<u32> = .None
+    let hex = text_of(c, "color").replace("#", "")
+    if hex.len() >= 6 {
+        let rgb: u32 = 0
+        let valid = true
+        for i in 0u64..6 {
+            let b = hex.byte(i)
+            let digit: u8 = if b >= '0' && b <= '9' { b - '0' }
+                else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+                else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+                else { 16 }
+            if digit == 16 { valid = false }
+            rgb = (rgb << 4) | (digit & 15).to_u32()
+        }
+        if valid { color = .Some(rgb) }
+    }
+    let window: Option<(f64, f64)> = .None
+    if c.get_view("window") is .Some(w) && w.get_view("start") is .Some(a) && w.get_view("end") is .Some(b) {
+        let lo = a.as_f64() ?? 0.0
+        let hi = b.as_f64() ?? 0.0
+        if hi > lo { window = .Some((lo, hi)) }
+    }
+    let active = if c.get_view("active") is .Some(x) { x.as_bool() ?? true } else { true }
+    Channel { label: text_of(c, "label"), color, window, active }
+}
+
+// ── Chunks ──────────────────────────────────────────────────────────────────────────────────
+
+/// The file that holds outer chunk `at`.
+priv fn chunk_path(a: Array, at: [u64]) -> str {
+    let key = a.prefix.clone()
+    for i in 0..at.len() {
+        if key.len() > 0 { key.push(a.separator) }
+        key.push_u64(at[i])
+    }
+    std.path.join(a.dir, key)
+}
+
+priv fn decode(a: Array, move stored: Vec<u8>) -> Vec<u8> fails { vein.Bad } {
+    let size = vein.product(a.chunk)? * a.sample.size()
+    let bytes = move stored
+    let i = a.codecs.len()
+    while i > 0 {
+        i -= 1
+        // Codecs wrapped by this one may hold a few bytes more than the plain chunk.
+        let cap = size + size / 16 + 1024
+        bytes = match a.codecs[i] {
+            .Blosc => vein.codec.blosc(bytes, cap)?,
+            .Gzip => vein.codec.gzip(bytes, cap)?,
+            .Zlib => vein.codec.zlib(bytes, cap)?,
+            .Zstd => vein.codec.zstd(bytes, cap)?,
+            .Lz4 => vein.codec.lz4_sized(bytes, cap)?,
+            .Crc32c => {
+                check_crc(bytes)?
+                bytes.truncate(bytes.len() - 4)
+                move bytes
+            },
+        }
+    }
+    if bytes.len() != size { fail bad("${a.dir}: a chunk holds ${bytes.len()} bytes instead of $size") }
+    if a.big_endian { vein.swap_items(mut bytes, a.sample.size()) }
+    if a.order.len() > 0 { untranspose(bytes, a.chunk, a.order, a.sample.size()) } else { move bytes }
+}
+
+priv fn check_crc(bytes: [u8]) fails { vein.Bad } {
+    if bytes.len() < 4 { fail bad("zarr chunk is shorter than its checksum") }
+    let body = bytes.len() - 4
+    if std.hash.crc32c(bytes[0..body]) != std.bytes.load_u32_le(bytes, body) { fail bad("zarr chunk checksum mismatch") }
+}
+
+/// Rewrites a chunk stored with its axes in `order` to C order.
+pub fn untranspose(src: [u8], chunk: [u64], order: [u64], item: u64) -> Vec<u8> {
+    let rank = chunk.len()
+    let strides = Vec.filled<u64>(rank, item)
+    let k = rank - 1
+    while k > 0 {
+        k -= 1
+        strides[k] = strides[k + 1] * chunk[k + 1]
+    }
+    let out = Vec.zeroed_u8(src.len())
+    let at = Vec.filled<u64>(rank, 0)
+    let to: u64 = 0
+    let from: u64 = 0
+    while from + item <= src.len() {
+        for b in 0..item { out[to + b] = src[from + b] }
+        from += item
+        let axis = rank
+        while axis > 0 {
+            axis -= 1
+            let stride = strides[order[axis]]
+            at[axis] += 1
+            to += stride
+            if at[axis] < chunk[order[axis]] { break }
+            to -= stride * at[axis]
+            at[axis] = 0
+        }
+    }
+    move out
+}
+
+/// The decoded chunk at grid position `at`, or `None` when the store leaves it out.
+pub fn read_chunk(a: Array, at: [u64]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { vein.Bad } {
+    let path = chunk_path(a, at)
+    let stored = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return .None,
+        e => fail vein.Bad.of_io(e, path),
+    }
+    .Some(decode(a, move stored)?)
+}
+
+/// The index of the shard at outer position `at`: a little-endian `(offset, length)` pair of
+/// `u64` for each inner chunk. Empty when the shard is missing.
+pub fn read_index(a: Array, shard: Shard, at: [u64]) -> Vec<u8> needs { std.sys.Fs } fails { vein.Bad } {
+    let path = chunk_path(a, at)
+    let len = shard.count * 16 + if shard.index_checksum { 4 } else { 0 }
+    let bytes = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if size < len { fail bad("$path is shorter than its shard index") }
+        std.sys.Fs.read_exact_at(fd, if shard.index_first { 0 } else { size - len }, len)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return [],
+        std.sys.IoError { kind, path: p } => fail vein.Bad.of_io(std.sys.IoError { kind, path: p }, path),
+        vein.Bad { message } => fail vein.Bad { message },
+    }
+    if shard.index_checksum { check_crc(bytes)? }
+    move bytes
+}
+
+/// The decoded inner chunk `inner` (its C-order position in the shard) of the shard at `at`.
+pub fn read_inner(a: Array, index: [u8], at: [u64], inner: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { vein.Bad } {
+    if index.len() < (inner + 1) * 16 { return .None }
+    let offset = std.bytes.load_u64_le(index, inner * 16)
+    let len = std.bytes.load_u64_le(index, inner * 16 + 8)
+    if offset == std.u64.MAX && len == std.u64.MAX { return .None }
+    if len > MAX_CHUNK_BYTES { fail bad("${a.dir}: corrupt shard index") }
+    let path = chunk_path(a, at)
+    let stored = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, offset, len)?
+    } catch { e => fail vein.Bad.of_io(e, path) }
+    .Some(decode(a, move stored)?)
+}
