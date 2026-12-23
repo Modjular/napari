@@ -211,7 +211,8 @@ pub fn Layer.apply(mut l: Layer, to: Setting) {
         .Symbol { name } => if symbols().contains(name) { l.style.symbol = name.clone() },
         .Tail { n } => l.style.tail = n,
         .Label { n } => l.style.label = std.num.min(n, 0xfffffffe),
-        .Kind { kind } => l.become(kind),
+        // A layer that started empty has no image to show.
+        .Kind { kind } => if l.raster is .Some(r) && r.source > 0 { l.become(kind) },
         .Rendering { name } => if renderings().contains(name) { l.style.rendering = name.clone() },
     }
 }
@@ -238,13 +239,17 @@ pub fn Layer.colors(l: Layer) -> Vec<u8> {
 /// somebody else to a value this copy is still sending waits its turn and loses.
 pub struct Replica {
     pub scene: Scene,
+    /// The scene as the server last gave it, while there are edits it has not confirmed. `scene` is
+    /// this with those edits made on top.
+    priv base: Option<Scene>,
     priv unsent: Vec<Edit>,
     priv sent: Vec<Edit>,
 }
 
-pub fn Replica.new(move scene: Scene) -> Replica { Replica { scene, unsent: [], sent: [] } }
+pub fn Replica.new(move scene: Scene) -> Replica { Replica { scene, base: .None, unsent: [], sent: [] } }
 
 pub fn Replica.make(mut r: Replica, move e: Edit) {
+    if r.base is .None { r.base = .Some(r.scene.clone()) }
     let target = e.target()
     if target is .Some(_) {
         r.scene.apply(e)
@@ -261,25 +266,28 @@ pub fn Replica.outgoing(mut r: Replica) -> Vec<Edit> {
     r.sent.clone()
 }
 
-priv fn touches(edits: [Edit], target: Target) -> bool {
-    for e in edits { if e.target() is .Some(t) && t == target { return true } }
-    false
-}
-
 /// Takes a batch the server accepted, in the server's order. `mine` marks this copy's own.
 pub fn Replica.receive(mut r: Replica, edits: [Edit], mine: bool) {
-    if mine { r.sent = [] }
-    for e in edits {
-        match e.target() {
-            .Some(t) => if !mine && !touches(r.sent, t) && !touches(r.unsent, t) { r.scene.apply(e) },
-            .None => r.scene.apply(e),
-        }
+    let base = std.mem.take(mut r.base) ?? {
+        for e in edits { r.scene.apply(e) }
+        return
     }
+    for e in edits { base.apply(e) }
+    if mine { r.sent = [] }
+    if r.sent.len() + r.unsent.len() == 0 {
+        r.scene = move base
+        return
+    }
+    r.scene = base.clone()
+    r.base = .Some(move base)
+    for e in r.sent { if e.target() is .Some(_) { r.scene.apply(e) } }
+    for e in r.unsent { if e.target() is .Some(_) { r.scene.apply(e) } }
 }
 
 /// Starts over from the server's scene after a lost connection, keeping what was not sent yet.
 pub fn Replica.restart(mut r: Replica, move scene: Scene) {
     r.scene = move scene
+    r.base = .None
     let waiting = std.mem.take(mut r.sent)
     waiting.append_move(std.mem.take(mut r.unsent))
     // An edit that depends on its place may have arrived; making it twice could do harm.

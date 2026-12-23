@@ -1,0 +1,96 @@
+/// One scene in several windows: whatever happens in whatever order, everybody ends up with the
+/// same one.
+namespace vein.core
+
+/// Random numbers that are the same in every run.
+pub struct Dice { pub at: u64 }
+
+@overflow(wrap)
+pub fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.at = d.at * 6364136223846793005 + 1442695040888963407
+    (d.at >> 33) % sides
+}
+
+priv fn Dice.real(mut d: Dice) -> f64 { d.roll(2000).to_f64() * 0.5 - 100.0 }
+
+/// Something a person, or an agent, may do.
+pub fn Dice.edit(mut d: Dice) -> Edit {
+    let layer = d.roll(5) + 1
+    let orders: Vec<Vec<u64>> = [[0, 1, 2], [1, 0, 2], [2, 0, 1], [1, 2, 0]]
+    match d.roll(16) {
+        0 => .Order { order: orders[d.roll(4)].clone() },
+        1 | 2 => .Solid { on: d.roll(2) == 0 },
+        3 | 4 => .Camera { camera: Camera { home: d.roll(5) == 0, center: [d.real(), d.real(), d.real()], zoom: 0.1 + d.roll(20).to_f64(), angles: [d.real(), 0.0, 0.0] } },
+        5 => .Select { layer },
+        6 => .Axis { axis: d.roll(3), at: d.roll(500) },
+        7 => .Remove { layer: if d.roll(3) == 0 { layer } else { 0 } },
+        8 => .Set { layer, to: .Kind { kind: if d.roll(2) == 0 { .Labels } else { .Image } } },
+        9 => .Set { layer, to: .Opacity { x: d.roll(100).to_f64() / 100.0 } },
+        10 => .Set { layer, to: .Limits { lo: d.real(), hi: d.real() } },
+        11 => .Set { layer, to: .Range { lo: d.real(), hi: d.real() } },
+        12 => .Set { layer, to: .Colormap { name: "magma" } },
+        13 => .Move { layer, to: d.roll(4) },
+        14 => .Insert { layer: Layer.marks("Marks", .Points, Marks.new(if d.roll(3) == 0 { 4 } else { 3 })) },
+        _ => .Draw { layer, form: .Dot, at: [d.real(), d.real(), d.real()] },
+    }
+}
+
+/// A window, and the batches of edits on their way to it: whether it made them, and what.
+priv struct Desk { v: Viewer, mail: Vec<(bool, Vec<Edit>)>, outbox: Vec<Edit>, shot: Option<(str, Camera)> }
+
+/// One frame. A 3D picture shows the server's layers when they are drawn, with the camera of the
+/// window.
+priv fn Desk.step(mut k: Desk, now: f64, server: Scene) {
+    let f = k.v.frame(now)
+    if f.edits.len() > 0 { k.outbox = f.edits.clone() }
+    for l in f.loads { k.v.loaded(l.id, true) }
+    if f.shot is .Some(s) {
+        k.shot = .Some((looks(server), s.camera.clone()))
+        k.v.act(.Shown)
+    }
+}
+
+/// What a 3D picture is made of besides the camera.
+priv fn looks(s: Scene) -> str {
+    let t = s.clone()
+    t.camera = Camera { home: true, center: [], zoom: 1.0, angles: [] }
+    t.selected = 0
+    t.canvas = Canvas { wide: 1.0, high: 1.0, ratio: 1.0 }
+    std.json.encode(t)
+}
+
+test "windows and server end up with the same scene, whoever was first" {
+    for game in 0u64..150 {
+        let d = Dice { at: game }
+        let server = stack([square(400, [5], true), square(300, [7], true), square(200, [], true)])
+        let desks: Vec<Desk> = []
+        for _ in 0u64..2 { desks.push(Desk { v: Viewer.new(server.clone()), mail: [], outbox: [], shot: .None }) }
+        let now: f64 = 0.0
+        for turn in 0u64..60 {
+            now += 40.0
+            // In the end everything arrives.
+            let calm = turn >= 40
+            for i in 0u64..2 {
+                if !calm && d.roll(3) == 0 { desks[i].v.make(d.edit()) }
+                if d.roll(2) == 0 || calm { desks[i].step(now, server) }
+                if desks[i].outbox.len() > 0 && (calm || d.roll(3) == 0) {
+                    let edits = std.mem.take(mut desks[i].outbox)
+                    for e in edits { server.apply(e) }
+                    desks[1 - i].mail.push((false, edits.clone()))
+                    desks[i].mail.push((true, move edits))
+                }
+                while desks[i].mail.len() > 0 && (calm || d.roll(3) == 0) {
+                    let (mine, edits) = desks[i].mail.remove(0) ?? break
+                    desks[i].v.receive(edits, mine)
+                }
+            }
+        }
+        for k in desks {
+            assert std.json.encode(k.v.replica.scene) == std.json.encode(server)
+            if !server.solid { continue }
+            let (drawn, camera) = k.shot.clone() ?? fail std.NotFound {}
+            assert drawn == looks(server)
+            assert camera.same(server.camera)
+        }
+    }
+}

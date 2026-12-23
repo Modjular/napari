@@ -50,31 +50,9 @@ test "layers move and go, and the selection stays on something" {
     assert s.layers.len() == 0 && s.selected == 0
 }
 
-@derive(Copy)
-priv struct Dice { state: u64 }
-
-@overflow(wrap)
-priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
-    d.state = d.state * 6364136223846793005 + 1442695040888963407
-    (d.state >> 33) % sides
-}
-
-priv fn random_edit(mut d: Dice) -> Edit {
-    let layer = 1 + d.roll(2)
-    match d.roll(7) {
-        0 => .Axis { axis: 0, at: d.roll(9) },
-        1 => .Set { layer, to: .Opacity { x: d.roll(100).to_f64() / 100.0 } },
-        2 => .Set { layer, to: .Limits { lo: d.roll(50).to_f64(), hi: 60.0 + d.roll(9000).to_f64() } },
-        3 => .Move { layer, to: d.roll(2) },
-        4 => .Select { layer },
-        5 => .Set { layer, to: .Tint { rgb: d.roll(1000).to_u32() } },
-        _ => .Focus { axis: d.roll(3) },
-    }
-}
-
 test "copies that edit at the same time end up the same" {
     for seed in 1u64..60 {
-        let dice = Dice { state: seed }
+        let dice = Dice { at: seed }
         let truth = shared()
         let copies = [Replica.new(shared()), Replica.new(shared()), Replica.new(shared())]
         // Batches on their way to the server, and accepted ones each copy has yet to see.
@@ -84,7 +62,7 @@ test "copies that edit at the same time end up the same" {
         for step in 0u64..400 {
             let who = dice.roll(3)
             match dice.roll(4) {
-                0 => if step < 300 { copies[who].make(random_edit(mut dice)) },
+                0 => if step < 300 { copies[who].make(dice.edit()) },
                 1 => {
                     let batch = copies[who].outgoing()
                     if batch.len() > 0 { posted.push((who, batch)) }

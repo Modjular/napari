@@ -47,12 +47,10 @@ pub fn Reel.next_shot(mut r: Reel, now: f64, canvas: Canvas, camera: Camera) -> 
 /// A picture arrived, or never will.
 pub fn Reel.landed(mut r: Reel) { if r.away > 0 { r.away -= 1 } }
 
-/// Whether an edit changes what a 3D picture shows. A window's own camera is in its request
-/// already.
-pub fn Edit.shows(e: Edit, mine: bool) -> bool {
+/// Whether an edit changes what a 3D picture shows.
+pub fn Edit.shows(e: Edit) -> bool {
     match e {
         .Pointer { .. } | .Canvas { .. } | .Focus { .. } | .Select { .. } | .Choose { .. } => false,
-        .Camera { .. } => !mine,
         _ => true,
     }
 }
